@@ -81,6 +81,29 @@ class UserRepository {
     return user;
   }
 
+  /// Just these accounts, one small read each, instead of every user.
+  Future<List<UserModel>> getUsers(Iterable<String> userIds) async {
+    final ids = userIds.where((id) => id.isNotEmpty).toSet().toList();
+    final records = await Future.wait(ids.map((id) => _rtdb.getMap(_userPath(id))));
+    return [
+      for (var i = 0; i < ids.length; i++)
+        if (records[i] != null)
+          UserModel.fromFirestore(id: ids[i], data: records[i]!),
+    ];
+  }
+
+  Future<List<UserModel>> listByRole(UserRole role) async {
+    final children = await _rtdb.queryChildren(
+      RtdbPaths.users,
+      orderBy: 'role',
+      equalTo: role.storageValue,
+    );
+    return [
+      for (final entry in children.entries)
+        UserModel.fromFirestore(id: entry.key, data: entry.value),
+    ];
+  }
+
   Future<List<UserModel>> listUsers() async {
     final children = await _rtdb.getChildren(RtdbPaths.users);
     final users = children.entries

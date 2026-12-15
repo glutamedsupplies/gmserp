@@ -11,6 +11,7 @@ import '../../core/utils/snackbar_helper.dart';
 import '../../models/company_model.dart';
 import '../../models/employee_day_schedule_override.dart';
 import '../../models/leave_request.dart';
+import '../../models/loaded_periods.dart';
 import '../../models/time_card_table.dart';
 import '../../models/time_card_salary.dart';
 import '../../models/time_entry.dart';
@@ -26,6 +27,7 @@ import '../../services/time_card_change_request_repository.dart';
 import '../../widgets/app_loading_card.dart';
 import '../../widgets/compact_page.dart';
 import '../../widgets/dashboard_scaffold.dart';
+import '../../widgets/load_older_prompt.dart';
 import '../../widgets/time_card_month_filter.dart';
 import '../../widgets/time_card_report_table.dart';
 import 'time_card_png_preview_screen.dart';
@@ -51,9 +53,6 @@ class _EmployeeTimeCardDetailsScreenState
   ];
 
   @override
-  Duration? get desktopRefreshInterval => const Duration(seconds: 5);
-
-  @override
   Future<void> refreshRealtimeData() async {
     _loadedKey = null;
     await _loadIfReady();
@@ -69,7 +68,7 @@ class _EmployeeTimeCardDetailsScreenState
   DateTime _now = DateTime.now();
   String? _loadedKey;
   bool _summaryExpanded = false;
-  TimeCardPeriodFilter _periodFilter = TimeCardPeriodFilter.wholeMonth;
+  TimeCardPeriodFilter _periodFilter = cutoffFilterFor(DateTime.now());
   DateTime _viewDate = DateTime(
     DateTime.now().year,
     DateTime.now().month,
@@ -194,6 +193,7 @@ class _EmployeeTimeCardDetailsScreenState
             row.status == 'Late' ||
             row.status == 'Absent' ||
             row.status == 'On Leave' ||
+            row.status == 'Pioneering Leave' ||
             row.hasData)
           row.workDate,
     };
@@ -209,6 +209,7 @@ class _EmployeeTimeCardDetailsScreenState
         rateHistory: profile.rateHistory,
         rows: rows,
         entries: periodEntries,
+        dayOverrides: _dayOverrides,
         weeklySchedule: profile.weeklySchedule,
         globalSchedule: globalSchedule,
       ),
@@ -533,8 +534,18 @@ class _EmployeeTimeCardDetailsScreenState
     final weekTotal = formatDurationShort(
       sumEntriesInRange(timeEntries.allEntries, startOfWeek(_now), _now, _now),
     );
-    final monthTotal = formatDurationShort(
-      sumEntriesInRange(timeEntries.allEntries, startOfMonth(_now), _now, _now),
+    final cutoffTotal = formatDurationShort(
+      sumEntriesInRange(
+        timeEntries.allEntries,
+        cutoffBounds(_now).start,
+        _now,
+        _now,
+      ),
+    );
+    final viewBounds = periodBounds(_periodFilter, _viewDate);
+    final periodLoaded = timeEntries.hasLoadedPeriod(
+      viewBounds.start,
+      viewBounds.end,
     );
 
     return DashboardScaffold(
@@ -589,7 +600,7 @@ class _EmployeeTimeCardDetailsScreenState
                   stats: [
                     _StatItem(label: 'Today', value: todayTotal),
                     _StatItem(label: 'Week', value: weekTotal),
-                    _StatItem(label: 'Month', value: monthTotal),
+                    _StatItem(label: 'Cut-off', value: cutoffTotal),
                     _StatItem(
                       label: 'Sessions',
                       value: '${timeEntries.todayEntries.length}',
@@ -607,7 +618,7 @@ class _EmployeeTimeCardDetailsScreenState
               onFilterChanged: (value) => setState(() => _periodFilter = value),
               onViewDateChanged: (value) => setState(() => _viewDate = value),
               onRefresh: _manualRefresh,
-              onViewPressed: user == null
+              onViewPressed: user == null || !periodLoaded
                   ? null
                   : () => _openPngPreview(
                       user: user,
@@ -619,27 +630,44 @@ class _EmployeeTimeCardDetailsScreenState
                     ),
             ),
             const SizedBox(height: 8),
-            TimeCardReportTable(
-              rows: tableRows,
-              employeeName: user?.username ?? '',
-              compact: true,
-              rowActionIcon: Icons.rate_review_outlined,
-              onEditRow: (row) {
-                _openRequestChangeModal(
+            if (!periodLoaded)
+              LoadOlderPrompt(
+                message:
+                    'Only the current cut-off is downloaded automatically. '
+                    'Load ${periodSubtitle(_periodFilter, _viewDate)} to see '
+                    'its records.',
+                buttonLabel: 'Load this period',
+                loading: timeEntries.isLoadingPeriod,
+                onLoad: () => context.read<TimeEntryProvider>().loadPeriod(
                   user: user!,
                   company: company,
-                  row: row,
-                  entries: timeEntries.allEntries,
-                );
-              },
-            ),
-            const SizedBox(height: 8),
-            _TableFooter(
-              rowCount: tableRows.where((row) => row.hasData).length,
-              totalHours: periodTotal,
-              filter: _periodFilter,
-            ),
-            if (timeEntries.allEntries.isEmpty) ...[
+                  start: viewBounds.start,
+                  end: viewBounds.end,
+                ),
+              )
+            else ...[
+              TimeCardReportTable(
+                rows: tableRows,
+                employeeName: user?.username ?? '',
+                compact: true,
+                rowActionIcon: Icons.rate_review_outlined,
+                onEditRow: (row) {
+                  _openRequestChangeModal(
+                    user: user!,
+                    company: company,
+                    row: row,
+                    entries: timeEntries.allEntries,
+                  );
+                },
+              ),
+              const SizedBox(height: 8),
+              _TableFooter(
+                rowCount: tableRows.where((row) => row.hasData).length,
+                totalHours: periodTotal,
+                filter: _periodFilter,
+              ),
+            ],
+            if (periodLoaded && timeEntries.allEntries.isEmpty) ...[
               const SizedBox(height: 8),
               _EmptyState(
                 icon: Icons.schedule_outlined,

@@ -5,10 +5,13 @@ import 'package:provider/provider.dart';
 
 import '../../core/constants/app_routes.dart';
 import '../../core/theme/app_colors.dart';
+import '../../core/utils/snackbar_helper.dart';
 import '../../models/company_model.dart';
 import '../../models/employee_day_schedule_override.dart';
 import '../../models/leave_request.dart';
+import '../../models/loaded_periods.dart';
 import '../../models/staff_assignment.dart';
+import '../../models/time_card_salary.dart';
 import '../../models/time_card_table.dart';
 import '../../models/time_entry.dart';
 import '../../models/user_role.dart';
@@ -23,6 +26,7 @@ import '../../services/time_entry_repository.dart';
 import '../../widgets/app_loading_card.dart';
 import '../../widgets/compact_page.dart';
 import '../../widgets/dashboard_scaffold.dart';
+import '../../widgets/load_older_prompt.dart';
 
 class AttendanceCalendarScreen extends StatefulWidget {
   const AttendanceCalendarScreen({super.key});
@@ -55,6 +59,10 @@ class _AttendanceCalendarScreenState extends State<AttendanceCalendarScreen>
 
   DateTime _month = DateTime(DateTime.now().year, DateTime.now().month);
   DateTime? _selected;
+
+  /// Admin / Super Admin: date ranges held in [_companyEntries].
+  final _periods = LoadedPeriods();
+  bool _loadingPeriod = false;
   List<LeaveRequest> _leaves = [];
   List<EmployeeDayScheduleOverride> _dayOverrides = [];
   List<TimeEntry> _entries = [];
@@ -132,6 +140,7 @@ class _AttendanceCalendarScreenState extends State<AttendanceCalendarScreen>
       }
       _companyId = company.id;
       await companies.loadStaff(company.id);
+      await companies.loadStaffUsers();
       if (!mounted) return;
       // Default to all employees.
       _employeeId = null;
@@ -194,8 +203,8 @@ class _AttendanceCalendarScreenState extends State<AttendanceCalendarScreen>
     });
 
     final companies = context.read<CompanyProvider>();
-    companies.loadUsers();
     await companies.loadStaff(companyId);
+    await companies.loadStaffUsers();
     if (!mounted) return;
 
     await _load(force: true, companyDocumentId: company?.firestoreId);
@@ -249,24 +258,18 @@ class _AttendanceCalendarScreenState extends State<AttendanceCalendarScreen>
 
       try {
         context.read<TimeCardSettingsProvider>().ensureLoaded();
-        await companies.loadMyAssignment(
-          companyId: company.id,
-          userId: user.id,
-        );
-        if (companies.staff.isEmpty) {
-          await companies.loadStaff(company.id);
-        }
-        if (!mounted) return;
-        await context.read<TimeEntryProvider>().loadDetailsForCompany(
-          user: user,
-          company: company,
-        );
-        final results = await Future.wait([
+        final results = await Future.wait<Object?>([
           _leaveRepo.listForUserCompany(userId: user.id, companyId: company.id),
           _dayOverrideRepo.listForUserCompany(
             userId: user.id,
             companyId: company.id,
             companyDocumentId: company.firestoreId,
+          ),
+          companies.loadMyAssignment(companyId: company.id, userId: user.id),
+          if (companies.staff.isEmpty) companies.loadStaff(company.id),
+          context.read<TimeEntryProvider>().loadDetailsForCompany(
+            user: user,
+            company: company,
           ),
         ]);
         if (!mounted) return;
@@ -331,14 +334,29 @@ class _AttendanceCalendarScreenState extends State<AttendanceCalendarScreen>
       _error = null;
     });
 
+    _periods.useOwner(company.id);
+    final range = defaultLoadRange(DateTime.now());
+    _periods.add(range.start, range.end);
+
     try {
       context.read<TimeCardSettingsProvider>().ensureLoaded();
       await companies.loadStaff(company.id);
       if (!mounted) return;
+      final docId = companyDocumentId ?? company.firestoreId;
       final results = await Future.wait([
-        _timeEntriesRepo.listByCompanyId(
-          company.id,
-          companyDocumentId: companyDocumentId ?? company.firestoreId,
+        Future.wait([
+          for (final range in _periods.ranges)
+            _timeEntriesRepo.listForCompanyPeriod(
+              company.id,
+              companyDocumentId: docId,
+              start: parseWorkDateString(range.start)!,
+              end: parseWorkDateString(range.end)!,
+            ),
+        ]).then(
+          (batches) => {
+            for (final batch in batches)
+              for (final entry in batch) entry.id: entry,
+          }.values.toList(),
         ),
         _leaveRepo.listByCompanyId(company.id),
       ]);
@@ -383,6 +401,75 @@ class _AttendanceCalendarScreenState extends State<AttendanceCalendarScreen>
     }
   }
 
+  bool _dayLoaded(DateTime day) => _isManager
+      ? _periods.covers(day, day)
+      : context.read<TimeEntryProvider>().hasLoadedPeriod(day, day);
+
+  DateRange get _monthBounds =>
+      periodBounds(TimeCardPeriodFilter.wholeMonth, _month);
+
+  bool get _monthLoaded {
+    final bounds = _monthBounds;
+    return _isManager
+        ? _periods.covers(bounds.start, bounds.end)
+        : context.read<TimeEntryProvider>().hasLoadedPeriod(
+            bounds.start,
+            bounds.end,
+          );
+  }
+
+  /// Downloads the rest of the shown month when the user asks for it.
+  Future<void> _loadMonth() async {
+    final user = context.read<AuthProvider>().user;
+    final companies = context.read<CompanyProvider>();
+    final bounds = _monthBounds;
+    if (user == null) return;
+    if (!_isManager) {
+      final company = companies.selectedCompany;
+      if (company == null) return;
+      final time = context.read<TimeEntryProvider>();
+      await time.loadPeriod(
+        user: user,
+        company: company,
+        start: bounds.start,
+        end: bounds.end,
+      );
+      if (mounted) setState(() => _entries = time.allEntries);
+      return;
+    }
+    final company = _activeCompany(companies);
+    if (company == null || _loadingPeriod) return;
+    setState(() => _loadingPeriod = true);
+    try {
+      final entries = await _timeEntriesRepo.listForCompanyPeriod(
+        company.id,
+        companyDocumentId: company.firestoreId,
+        start: bounds.start,
+        end: bounds.end,
+      );
+      if (!mounted || _activeCompany(companies)?.id != company.id) return;
+      _periods.add(bounds.start, bounds.end);
+      final ids = {for (final entry in entries) entry.id};
+      final merged = [
+        ...entries,
+        ..._companyEntries.where((entry) => !ids.contains(entry.id)),
+      ];
+      final employeeId = _employeeId;
+      setState(() {
+        _companyEntries = merged;
+        _entries = employeeId == null
+            ? merged
+            : merged.where((e) => e.userId == employeeId).toList();
+      });
+    } catch (_) {
+      if (mounted) {
+        SnackBarHelper.showError(context, 'Could not load that month.');
+      }
+    } finally {
+      if (mounted) setState(() => _loadingPeriod = false);
+    }
+  }
+
   Map<String, List<TimeEntry>> _entriesByDate(List<TimeEntry> all) {
     final map = <String, List<TimeEntry>>{};
     for (final entry in all) {
@@ -417,6 +504,7 @@ class _AttendanceCalendarScreenState extends State<AttendanceCalendarScreen>
     required StaffAssignment member,
     required Map<String, List<TimeEntry>> companyByDate,
   }) {
+    if (!_dayLoaded(day)) return AttendanceStatus.pending;
     final schedule = context.read<TimeCardSettingsProvider>().schedule;
     final workDate = formatWorkDate(day);
     final entries = (companyByDate[workDate] ?? const <TimeEntry>[])
@@ -444,6 +532,7 @@ class _AttendanceCalendarScreenState extends State<AttendanceCalendarScreen>
     required List<StaffAssignment> staffList,
     required Map<String, List<TimeEntry>> companyByDate,
   }) {
+    if (!_dayLoaded(day)) return AttendanceStatus.pending;
     // All employees: show the most severe status among staff for calendar dots.
     if (_isManager && _employeeId == null) {
       return _aggregateStatusForDay(
@@ -497,6 +586,7 @@ class _AttendanceCalendarScreenState extends State<AttendanceCalendarScreen>
         return 4;
       case AttendanceStatus.onLeave:
       case AttendanceStatus.emergency:
+      case AttendanceStatus.pioneeringLeave:
         return 3;
       case AttendanceStatus.present:
         return 2;
@@ -545,6 +635,8 @@ class _AttendanceCalendarScreenState extends State<AttendanceCalendarScreen>
         return const Color(0xFF2563EB);
       case AttendanceStatus.emergency:
         return const Color(0xFF9333EA);
+      case AttendanceStatus.pioneeringLeave:
+        return const Color(0xFF0F766E);
       case AttendanceStatus.offDay:
         return AppColors.of(context).textHint;
       case AttendanceStatus.pending:
@@ -823,6 +915,19 @@ class _AttendanceCalendarScreenState extends State<AttendanceCalendarScreen>
                 ],
               ),
             ),
+            if (!_monthLoaded) ...[
+              SizedBox(height: density.sectionGap),
+              LoadOlderPrompt(
+                message:
+                    'Only the current cut-off is downloaded automatically. '
+                    'Days that are not loaded show as blank.',
+                buttonLabel: 'Load ${monthYearLabel(_month)}',
+                loading: manager
+                    ? _loadingPeriod
+                    : context.watch<TimeEntryProvider>().isLoadingPeriod,
+                onLoad: _loadMonth,
+              ),
+            ],
             SizedBox(height: density.sectionGap),
             Wrap(
               spacing: 10,
@@ -1025,7 +1130,8 @@ class _DayCell extends StatelessWidget {
         status == AttendanceStatus.present ||
         status == AttendanceStatus.late ||
         status == AttendanceStatus.absent ||
-        status == AttendanceStatus.onLeave;
+        status == AttendanceStatus.onLeave ||
+        status == AttendanceStatus.pioneeringLeave;
 
     return Padding(
       padding: const EdgeInsets.all(2),

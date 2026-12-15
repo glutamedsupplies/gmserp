@@ -7,6 +7,8 @@ import '../../providers/auth_provider.dart';
 import '../../providers/company_provider.dart';
 import '../../providers/pending_requests_provider.dart';
 import '../../providers/user_outcome_notifications_provider.dart';
+import '../../models/user_role.dart';
+import '../../services/time_entry_repository.dart';
 
 /// Keeps inbox/tray listeners aligned with auth and company code unlock.
 ///
@@ -37,4 +39,8 @@ void syncUserNotificationProvidersWith({
 
   pendingRequests.syncUser(user, companyUnlocked: allowed);
   userOutcomes.syncUser(user, activeCompany: company, companyUnlocked: allowed);
+
+  if (user?.role == UserRole.admin || user?.role == UserRole.superAdmin) {
+    TimeEntryRepository.repairPeriodFieldsOnce();
+  }
 }

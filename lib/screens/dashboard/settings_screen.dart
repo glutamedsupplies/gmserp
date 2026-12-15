@@ -13,6 +13,7 @@ import '../../providers/auth_provider.dart';
 import '../../providers/pending_requests_provider.dart';
 import '../../providers/settings_provider.dart';
 import '../../services/app_update_service.dart';
+import '../../services/company_repository.dart';
 import '../../services/firestore_to_rtdb_migration.dart';
 import '../../services/notification_service.dart';
 import '../../core/utils/feedback_toast.dart';
@@ -158,11 +159,22 @@ class SettingsScreen extends StatelessWidget {
                 SizedBox(height: density.sectionGap + 8),
                 _SectionLabel('Data migration'),
                 _SettingsCard(
-                  child: _NavRow(
-                    icon: Icons.cloud_sync_rounded,
-                    title: 'Copy Firestore → Realtime Database',
-                    subtitle: 'One-time import of users, companies, time cards, and requests',
-                    onTap: () => _runFirestoreMigration(context),
+                  child: Column(
+                    children: [
+                      _NavRow(
+                        icon: Icons.cloud_sync_rounded,
+                        title: 'Copy Firestore → Realtime Database',
+                        subtitle: 'One-time import of users, companies, time cards, and requests',
+                        onTap: () => _runFirestoreMigration(context),
+                      ),
+                      Divider(height: 1, color: colors.border),
+                      _NavRow(
+                        icon: Icons.account_tree_rounded,
+                        title: 'Move staff, roles and tasks out of companies',
+                        subtitle: 'Cuts company download size. Run after everyone has updated the app',
+                        onTap: () => _runCompanyLayoutMigration(context),
+                      ),
+                    ],
                   ),
                 ),
               ],
@@ -213,6 +225,49 @@ Future<void> _runFirestoreMigration(BuildContext context) async {
     if (!context.mounted) return;
     FeedbackToast.hideLoading();
     FeedbackToast.showDanger(context, e.toString(), title: 'Migration failed');
+  }
+}
+
+Future<void> _runCompanyLayoutMigration(BuildContext context) async {
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: const Text('Move staff, roles and tasks?'),
+      content: const Text(
+        'Each company\'s staff, roles and tasks move to their own storage, so '
+        'company lists download far less data.\n\n'
+        'Older app versions will no longer see staff, roles or tasks after '
+        'this. Only run it once everyone has updated. Companies already moved '
+        'are skipped, so it is safe to run again.',
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx, false),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(ctx, true),
+          child: const Text('Move'),
+        ),
+      ],
+    ),
+  );
+  if (confirmed != true || !context.mounted) return;
+
+  FeedbackToast.showLoading(context, message: 'Moving company data…');
+  try {
+    final result = await CompanyRepository().migrateToSplitLayout();
+    if (!context.mounted) return;
+    FeedbackToast.hideLoading();
+    if (result.failures.isEmpty) {
+      FeedbackToast.showSuccess(context, result.summary, title: 'Move done');
+    } else {
+      FeedbackToast.showDanger(context, result.summary, title: 'Move incomplete');
+    }
+  } catch (e) {
+    if (!context.mounted) return;
+    FeedbackToast.hideLoading();
+    FeedbackToast.showDanger(context, e.toString(), title: 'Move failed');
   }
 }
 

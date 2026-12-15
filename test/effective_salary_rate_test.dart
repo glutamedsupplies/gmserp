@@ -57,16 +57,23 @@ void main() {
     expect(result.basicPay, 950);
     expect(result.lateDeduction, closeTo(450 / 8 + 500 / 8, 0.001));
   });
-  test('old period display and emergency pay retain historical rate', () {
+  test('emergency leave is unpaid and counts each date once', () {
     final result = computeEmployeeSalaryBreakdown(
       employeeId: 'u',
       employeeName: 'Employee',
       dailyRate: 500,
       rateHistory: history,
-      rows: [row(15, status: 'Emergency')],
+      rows: [
+        row(15, status: 'Emergency'),
+        row(15, status: 'Emergency'),
+      ],
     );
     expect(result.dailyRate, 450);
-    expect(result.basicPay, 450);
+    expect(result.emergencyDays, 1);
+    expect(result.excuseDays, 1);
+    expect(result.payableDays, 0);
+    expect(result.basicPay, 0);
+    expect(result.netPay, 0);
     expect(result.minuteRate, 450 / 480);
   });
   test(

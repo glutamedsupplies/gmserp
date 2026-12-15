@@ -3,6 +3,7 @@ import 'time_entry.dart';
 
 enum AttendanceStatus {
   emergency,
+  pioneeringLeave,
   present,
   late,
   absent,
@@ -14,6 +15,8 @@ enum AttendanceStatus {
     switch (this) {
       case AttendanceStatus.emergency:
         return 'Emergency';
+      case AttendanceStatus.pioneeringLeave:
+        return 'Pioneering Leave';
       case AttendanceStatus.present:
         return 'Present';
       case AttendanceStatus.late:
@@ -33,6 +36,8 @@ enum AttendanceStatus {
     switch (value) {
       case 'Emergency':
         return AttendanceStatus.emergency;
+      case 'Pioneering Leave':
+        return AttendanceStatus.pioneeringLeave;
       case 'Present':
         return AttendanceStatus.present;
       case 'Late':
@@ -103,16 +108,21 @@ enum WorkWeekPattern {
 class TimeCardSchedule {
   final int workdayHours;
   final int breakMinutes;
+
   /// Lunch / unpaid break start hour (0–23). Default noon.
   final int breakStartHour;
+
   /// Lunch / unpaid break start minute (0–59).
   final int breakStartMinute;
   final int overtimeAfterHours;
   final WorkWeekPattern workWeek;
+
   /// Scheduled shift start hour (0–23).
   final int shiftStartHour;
+
   /// Scheduled shift start minute (0–59).
   final int shiftStartMinute;
+
   /// Unused; kept for RTDB compatibility. Late status uses shift start with no grace.
   final int lateGraceMinutes;
 
@@ -172,13 +182,17 @@ class TimeCardSchedule {
       workdayHours: parseFirebaseInt(data['workdayHours'], 8),
       breakMinutes: parseFirebaseInt(data['breakMinutes'], 60),
       breakStartHour: parseFirebaseInt(data['breakStartHour'], 12).clamp(0, 23),
-      breakStartMinute:
-          parseFirebaseInt(data['breakStartMinute'], 0).clamp(0, 59),
+      breakStartMinute: parseFirebaseInt(
+        data['breakStartMinute'],
+        0,
+      ).clamp(0, 59),
       overtimeAfterHours: parseFirebaseInt(data['overtimeAfterHours'], 8),
       workWeek: WorkWeekPattern.fromStorage(data['workWeek']?.toString()),
       shiftStartHour: parseFirebaseInt(data['shiftStartHour'], 9).clamp(0, 23),
-      shiftStartMinute:
-          parseFirebaseInt(data['shiftStartMinute'], 0).clamp(0, 59),
+      shiftStartMinute: parseFirebaseInt(
+        data['shiftStartMinute'],
+        0,
+      ).clamp(0, 59),
       lateGraceMinutes: 0,
     );
   }
@@ -196,4 +210,38 @@ class TimeCardSchedule {
       'lateGraceMinutes': lateGraceMinutes,
     };
   }
+}
+
+/// Minutes of unpaid break overlapping `[from, to)`.
+int unpaidBreakOverlapMinutes({
+  required DateTime from,
+  required DateTime to,
+  required DateTime breakStart,
+  required DateTime breakEnd,
+}) {
+  if (!to.isAfter(from) || !breakEnd.isAfter(breakStart)) return 0;
+  final overlapStart = from.isAfter(breakStart) ? from : breakStart;
+  final overlapEnd = to.isBefore(breakEnd) ? to : breakEnd;
+  if (!overlapEnd.isAfter(overlapStart)) return 0;
+  return overlapEnd.difference(overlapStart).inMinutes;
+}
+
+/// Payable early-out minutes before a scheduled shift end, excluding lunch.
+int earlyOutMinutesToShiftEnd({
+  required DateTime date,
+  required DateTime timeOut,
+  required DateTime shiftEnd,
+  required TimeCardSchedule globalSchedule,
+}) {
+  if (!timeOut.isBefore(shiftEnd)) return 0;
+
+  final wallMinutes = shiftEnd.difference(timeOut).inMinutes;
+  final lunchSkipped = unpaidBreakOverlapMinutes(
+    from: timeOut,
+    to: shiftEnd,
+    breakStart: globalSchedule.breakStartOn(date),
+    breakEnd: globalSchedule.breakEndOn(date),
+  );
+  final payable = wallMinutes - lunchSkipped;
+  return payable < 0 ? 0 : payable;
 }

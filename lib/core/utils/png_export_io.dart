@@ -30,7 +30,11 @@ Future<String?> savePngBytesImpl(Uint8List bytes, String fileName) async {
   // Windows / Linux — save to the user Downloads folder.
   final downloads = await getDownloadsDirectory();
   final dir = downloads ?? await getApplicationDocumentsDirectory();
-  final file = File('${dir.path}${Platform.pathSeparator}$fileName');
+  final base = '${dir.path}${Platform.pathSeparator}$nameWithoutExt';
+  var file = File('$base.png');
+  for (var copy = 2; await file.exists(); copy++) {
+    file = File('$base ($copy).png');
+  }
   await file.writeAsBytes(bytes, flush: true);
   return file.path;
 }

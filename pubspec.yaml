@@ -30,6 +30,8 @@ dependencies:
   google_fonts: ^8.2.1
   http: ^1.6.0
   firebase_messaging: ^16.7.0
+  mobile_scanner: ^7.4.2
+  qr_flutter: ^4.1.0
 
 dev_dependencies:
   flutter_test:

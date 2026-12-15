@@ -1,5 +1,6 @@
 import '../models/time_card_profile_change.dart';
 import 'rtdb/rtdb_paths.dart';
+import 'rtdb/rtdb_queries.dart';
 import 'rtdb/rtdb_service.dart';
 
 class TimeCardProfileChangeRepository {
@@ -54,8 +55,13 @@ class TimeCardProfileChangeRepository {
     return change;
   }
 
-  Future<List<TimeCardProfileChange>> listAll() async {
-    final children = await _rtdb.getChildren(RtdbPaths.timeCardProfileChanges);
+  /// Changes created from [since] onward.
+  Future<List<TimeCardProfileChange>> listSince(DateTime since) async {
+    final children = await queryCreatedSince(
+      _rtdb,
+      RtdbPaths.timeCardProfileChanges,
+      since,
+    );
     final items = children.entries
         .map(
           (entry) => TimeCardProfileChange.fromFirestore(
@@ -71,8 +77,11 @@ class TimeCardProfileChangeRepository {
     return items;
   }
 
-  Future<List<TimeCardProfileChange>> listForRecipient(String userId) async {
-    final items = await listAll();
+  Future<List<TimeCardProfileChange>> listForRecipient(
+    String userId, {
+    required DateTime since,
+  }) async {
+    final items = await listSince(since);
     return items.where((item) => item.recipientIds.contains(userId)).toList();
   }
 }

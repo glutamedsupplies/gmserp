@@ -1,16 +1,12 @@
 import '../core/utils/firebase_data.dart';
 import '../models/clock_request.dart';
 import '../models/company_model.dart';
-import '../models/employee_time_card_profile.dart';
-import '../models/employee_day_schedule_override.dart';
-import '../models/leave_request.dart';
 import '../models/staff_assignment.dart';
-import '../models/time_card_schedule.dart';
-import '../models/time_card_salary.dart';
 import '../models/time_entry.dart';
 import '../models/user_model.dart';
 import 'company_repository.dart';
 import 'rtdb/rtdb_paths.dart';
+import 'rtdb/rtdb_queries.dart';
 import 'rtdb/rtdb_service.dart';
 import 'time_entry_repository.dart';
 
@@ -19,9 +15,9 @@ class ClockRequestRepository {
     RtdbService? rtdb,
     TimeEntryRepository? timeEntries,
     CompanyRepository? companies,
-  })  : _rtdb = rtdb ?? RtdbService(),
-        _timeEntries = timeEntries ?? TimeEntryRepository(),
-        _companies = companies ?? CompanyRepository();
+  }) : _rtdb = rtdb ?? RtdbService(),
+       _timeEntries = timeEntries ?? TimeEntryRepository(),
+       _companies = companies ?? CompanyRepository();
 
   final RtdbService _rtdb;
   final TimeEntryRepository _timeEntries;
@@ -32,8 +28,16 @@ class ClockRequestRepository {
   String _requestPath(String requestId) =>
       '${RtdbPaths.clockRequests}/$requestId';
 
-  Future<List<ClockRequest>> _loadAll() async {
-    final children = await _rtdb.getChildren(RtdbPaths.clockRequests);
+  /// Pending lookups only need the user's recent requests.
+  static const _pendingLookupLimit = 40;
+
+  Future<List<ClockRequest>> _loadForUser(String userId, {int? limit}) async {
+    final children = await queryUserChildren(
+      _rtdb,
+      RtdbPaths.clockRequests,
+      userId: userId,
+      limitToLast: limit,
+    );
     return _sortedEntries(children.entries);
   }
 
@@ -62,10 +66,13 @@ class ClockRequestRepository {
     return trimmed;
   }
 
-  Future<List<ClockRequest>> listAll() async => _loadAll();
-
-  Future<List<ClockRequest>> listPending() async {
-    return (await _loadAll()).where((request) => request.isPending).toList();
+  /// Requests created from [since] onward plus every pending one.
+  Future<List<ClockRequest>> listSince(DateTime since) async {
+    final results = await Future.wait([
+      queryCreatedSince(_rtdb, RtdbPaths.clockRequests, since),
+      queryPending(_rtdb, RtdbPaths.clockRequests),
+    ]);
+    return _sortedEntries({for (final result in results) ...result}.entries);
   }
 
   Future<List<ClockRequest>> listForUserCompany({
@@ -73,11 +80,8 @@ class ClockRequestRepository {
     required String companyId,
     String? workDate,
   }) async {
-    var items = (await _loadAll())
-        .where(
-          (request) =>
-              request.userId == userId && request.companyId == companyId,
-        )
+    var items = (await _loadForUser(userId, limit: _pendingLookupLimit))
+        .where((request) => request.companyId == companyId)
         .toList();
     if (workDate != null && workDate.isNotEmpty) {
       items = items.where((request) => request.workDate == workDate).toList();
@@ -85,11 +89,9 @@ class ClockRequestRepository {
     return items;
   }
 
-  Future<List<ClockRequest>> listForUser(String userId) async {
-    return (await _loadAll())
-        .where((request) => request.userId == userId)
-        .toList();
-  }
+  /// The user's requests, or only the newest [limit].
+  Future<List<ClockRequest>> listForUser(String userId, {int? limit}) =>
+      _loadForUser(userId, limit: limit);
 
   Future<ClockRequest?> getById(String requestId) async {
     if (requestId.trim().isEmpty) return null;
@@ -128,96 +130,6 @@ class ClockRequestRepository {
       if (item.isPending && item.isClockOut) return item;
     }
     return null;
-  }
-
-  Future<ClockRequest> submitClockIn({
-    required UserModel user,
-    required CompanyModel company,
-    required String note,
-    DateTime? requestedAt,
-    EmployeeWeeklySchedule? weeklySchedule,
-    TimeCardSchedule? globalSchedule,
-    List<LeaveRequest> leaves = const [],
-    List<EmployeeDayScheduleOverride> dayOverrides = const [],
-  }) async {
-    final at = requestedAt ?? DateTime.now();
-    final global = globalSchedule ?? TimeCardSchedule.defaults;
-    final blockReason = clockInBlockReasonFor(
-      at: at,
-      weeklySchedule: weeklySchedule,
-      globalSchedule: global,
-      leaves: leaves,
-      dayOverrides: dayOverrides,
-      employeeId: user.id,
-    );
-    if (blockReason != null) {
-      throw StateError(
-        clockInBlockedMessage(
-          at: at,
-          reason: blockReason,
-          weeklySchedule: weeklySchedule,
-          globalSchedule: global,
-        ),
-      );
-    }
-    final workDate = formatWorkDate(at);
-    final noteText = _requireNote(note);
-    await _ensureNotLocked(userId: user.id, companyId: company.id);
-
-    final open = await _timeEntries.getOpenEntry(
-      userId: user.id,
-      companyId: company.id,
-      companyDocumentId: company.firestoreId,
-    );
-    if (open != null && open.workDate == workDate) {
-      throw StateError('You already have an open time entry for today.');
-    }
-
-    final today = await _timeEntries.getEntryForWorkDate(
-      userId: user.id,
-      companyId: company.id,
-      workDate: workDate,
-      companyDocumentId: company.firestoreId,
-    );
-    if (today != null) {
-      throw StateError(
-        'You already have a time card for today. '
-        'Only one session is allowed per day.',
-      );
-    }
-
-    final pendingIn = await findPendingClockIn(
-      userId: user.id,
-      companyId: company.id,
-      workDate: workDate,
-    );
-    if (pendingIn != null) {
-      throw StateError(
-        'You already have a pending time-in request for today '
-        '(${pendingIn.requestedAtLabel}).',
-      );
-    }
-
-    final id = _rtdb.newKey(RtdbPaths.clockRequests);
-    final data = <String, dynamic>{
-      'type': ClockRequest.typeClockIn,
-      'status': 'pending',
-      'userId': user.id,
-      'username': user.username,
-      'userEmail': user.email,
-      'companyId': company.id,
-      'companyDocumentId': company.firestoreId,
-      'companyName': company.name,
-      'workDate': workDate,
-      'requestedAt': writeFirebaseDate(at),
-      'entryId': null,
-      'note': noteText,
-      'createdAt': serverTimestamp(),
-      'updatedAt': serverTimestamp(),
-    };
-
-    await _rtdb.set(_requestPath(id), data);
-    return ClockRequest.fromFirestore(id: id, data: data);
   }
 
   Future<ClockRequest> submitClockOut({
@@ -498,8 +410,9 @@ class ClockRequestRepository {
         )
         .toList();
     items.sort((a, b) {
-      final byCreated = (b.createdAt ?? b.requestedAt)
-          .compareTo(a.createdAt ?? a.requestedAt);
+      final byCreated = (b.createdAt ?? b.requestedAt).compareTo(
+        a.createdAt ?? a.requestedAt,
+      );
       if (byCreated != 0) return byCreated;
       return b.requestedAt.compareTo(a.requestedAt);
     });

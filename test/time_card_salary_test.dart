@@ -30,7 +30,7 @@ void main() {
           timeInMinute: 0,
         ),
       });
-      final monday = DateTime(2026, 8, 24); // Monday
+      // 2026-08-24 is a Monday.
       expect(
         isClockInAllowedAt(
           at: DateTime(2026, 8, 24, 8, 59),
@@ -281,6 +281,21 @@ void main() {
       );
     }
 
+    test('unpaid leave day earns no salary', () {
+      final breakdown = computeEmployeeSalaryBreakdown(
+        employeeId: 'u1',
+        employeeName: 'Alice',
+        dailyRate: 500,
+        rows: [row(workDate: '2026-08-26', status: 'On Leave')],
+        globalSchedule: schedule,
+      );
+
+      expect(breakdown.excuseDays, 1);
+      expect(breakdown.payableDays, 0);
+      expect(breakdown.grossPay, 0);
+      expect(breakdown.netPay, 0);
+    });
+
     test('₱500 day, 90 min late → deduction 93.75, net 406.25', () {
       final breakdown = computeEmployeeSalaryBreakdown(
         employeeId: 'u1',
@@ -397,6 +412,84 @@ void main() {
       expect(breakdown.lateDeduction, closeTo(93.75, 1e-9));
       expect(breakdown.totalEarlyOutMinutes, 0);
       expect(breakdown.netPay, closeTo(13000 - 93.75, 1e-9));
+    });
+
+    test('emergency leave is unpaid without clock entries', () {
+      final breakdown = computeEmployeeSalaryBreakdown(
+        employeeId: 'u1',
+        employeeName: 'Alice',
+        dailyRate: 500,
+        rows: [
+          row(workDate: '2026-08-25', status: 'Present'),
+          row(workDate: '2026-08-26', status: 'Emergency'),
+        ],
+        entries: [entry(timeIn: DateTime(2026, 8, 25, 9, 0))],
+        globalSchedule: schedule,
+      );
+      expect(breakdown.emergencyDays, 1);
+      expect(breakdown.excuseDays, 1);
+      expect(breakdown.payableDays, 1);
+      expect(breakdown.basicPay, 500);
+      expect(breakdown.netPay, 500);
+      expect(breakdown.lateDeduction, 0);
+      expect(breakdown.earlyOutDeduction, 0);
+    });
+
+    test('Pioneering Leave pays the full daily rate without clock entries', () {
+      final breakdown = computeEmployeeSalaryBreakdown(
+        employeeId: 'u1',
+        employeeName: 'Alice',
+        dailyRate: 500,
+        rows: [row(workDate: '2026-08-26', status: 'Pioneering Leave')],
+        globalSchedule: schedule,
+      );
+
+      expect(breakdown.pioneeringDays, 1);
+      expect(breakdown.payableDays, 1);
+      expect(breakdown.basicPay, 500);
+      expect(breakdown.netPay, 500);
+    });
+
+    test('attendance status shows late and early out together', () {
+      final workDate = DateTime(2026, 8, 26);
+      final rows = buildTimeCardTableRows(
+        allEntries: [
+          entry(
+            timeIn: DateTime(2026, 8, 26, 10),
+            timeOut: DateTime(2026, 8, 26, 17),
+          ),
+        ],
+        filter: TimeCardPeriodFilter.daily,
+        now: DateTime(2026, 8, 27),
+        viewDate: workDate,
+        schedule: schedule,
+        employeeId: 'u1',
+      );
+
+      expect(rows, hasLength(1));
+      expect(rows.single.status, 'Late');
+      expect(rows.single.isEarlyOut, isTrue);
+      expect(rows.single.statusLabel, 'Late · Early Out');
+    });
+
+    test('attendance status marks early out without late arrival', () {
+      final rows = buildTimeCardTableRows(
+        allEntries: [
+          entry(
+            timeIn: DateTime(2026, 8, 26, 9),
+            timeOut: DateTime(2026, 8, 26, 17),
+          ),
+        ],
+        filter: TimeCardPeriodFilter.daily,
+        now: DateTime(2026, 8, 27),
+        viewDate: DateTime(2026, 8, 26),
+        schedule: schedule,
+        employeeId: 'u1',
+      );
+
+      expect(rows.single.status, 'Present');
+      expect(rows.single.isEarlyOut, isTrue);
+      expect(rows.single.statusLabel, 'Present · Early Out');
     });
 
     test('net pay never goes below 0', () {

@@ -2,6 +2,7 @@ import '../../core/utils/realtime_page.dart';
 
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
@@ -13,16 +14,25 @@ import '../../models/leave_request.dart';
 import '../../models/staff_assignment.dart';
 import '../../models/time_card_salary.dart';
 import '../../models/time_entry.dart';
+import '../../models/time_in_qr.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/company_provider.dart';
 import '../../providers/time_card_settings_provider.dart';
 import '../../providers/time_entry_provider.dart';
+import '../../services/company_repository.dart';
 import '../../services/employee_day_schedule_override_repository.dart';
 import '../../services/leave_request_repository.dart';
 import '../../services/rtdb/rtdb_service.dart';
 import '../../widgets/compact_page.dart';
 import '../../widgets/dashboard_scaffold.dart';
 import '../../widgets/primary_button.dart';
+import 'time_in_qr_scanner_screen.dart';
+
+/// Phones must scan the company's QR code to time in; web and desktop do not.
+bool get _timeInNeedsQrScan =>
+    !kIsWeb &&
+    (defaultTargetPlatform == TargetPlatform.android ||
+        defaultTargetPlatform == TargetPlatform.iOS);
 
 class EmployeeTimeInOutScreen extends StatefulWidget {
   const EmployeeTimeInOutScreen({super.key});
@@ -43,9 +53,6 @@ class _EmployeeTimeInOutScreenState extends State<EmployeeTimeInOutScreen>
     'timeCardDayOverrides',
     'timeCardSettings',
   ];
-
-  @override
-  Duration? get desktopRefreshInterval => const Duration(seconds: 5);
 
   @override
   Future<void> refreshRealtimeData() async {
@@ -165,16 +172,6 @@ class _EmployeeTimeInOutScreenState extends State<EmployeeTimeInOutScreen>
     final company = context.read<CompanyProvider>().selectedCompany;
     if (user == null || company == null) return;
 
-    if (_clockRequestsLocked) {
-      SnackBarHelper.showError(
-        context,
-        'Time in/out requests are locked after '
-        '${StaffAssignment.clockDeclineLimit} declines. '
-        'Ask an admin or super admin to edit your time card settings to unlock.',
-      );
-      return;
-    }
-
     final companies = context.read<CompanyProvider>();
     final settings = context.read<TimeCardSettingsProvider>();
     final weeklySchedule =
@@ -216,21 +213,32 @@ class _EmployeeTimeInOutScreenState extends State<EmployeeTimeInOutScreen>
       return;
     }
 
-    final note = await _promptNote(
-      title: 'Request time in',
-      message:
-          'Submit a time-in request for ${company.name}.\n\n'
-          'Add a note (required). An admin or super admin must approve it '
-          'before it is saved. After 3 declines, new requests are locked '
-          'until an admin edits your time card settings.',
-      confirmLabel: 'Request time in',
-    );
-    if (note == null || !mounted) return;
+    if (_timeInNeedsQrScan) {
+      final scanned = await Navigator.of(context).push<String>(
+        MaterialPageRoute(
+          builder: (_) => TimeInQrScannerScreen(companyName: company.name),
+        ),
+      );
+      if (scanned == null || !mounted) return;
+      String? rejection;
+      try {
+        final latest = await CompanyRepository().fetchCompany(company.id);
+        rejection = latest == null
+            ? 'Could not load ${company.name}. Try again.'
+            : TimeInQr.rejectionFor(scanned, latest);
+      } catch (_) {
+        rejection = 'Could not check the QR code. Check your connection.';
+      }
+      if (!mounted) return;
+      if (rejection != null) {
+        SnackBarHelper.showError(context, rejection);
+        return;
+      }
+    }
 
-    final ok = await context.read<TimeEntryProvider>().requestClockIn(
+    final ok = await timeEntries.clockIn(
       user: user,
       company: company,
-      note: note,
       weeklySchedule: weeklySchedule,
       globalSchedule: globalSchedule,
       leaves: _leaves,
@@ -238,18 +246,17 @@ class _EmployeeTimeInOutScreenState extends State<EmployeeTimeInOutScreen>
     );
     if (!mounted) return;
     if (ok) {
-      final pending = context.read<TimeEntryProvider>().pendingClockIn;
+      final saved = timeEntries.activeEntry;
       SnackBarHelper.showSuccess(
         context,
-        pending == null
-            ? 'Time-in request submitted for approval.'
-            : 'Time-in request submitted at ${pending.requestedAtLabel}. Waiting for approval.',
+        saved == null
+            ? 'Time in saved.'
+            : 'Time in saved at ${formatClockTime(saved.timeIn)}.',
       );
     } else {
       SnackBarHelper.showError(
         context,
-        context.read<TimeEntryProvider>().errorMessage ??
-            'Could not submit time-in request.',
+        timeEntries.errorMessage ?? 'Could not save time in.',
       );
     }
   }
@@ -290,7 +297,7 @@ class _EmployeeTimeInOutScreenState extends State<EmployeeTimeInOutScreen>
         context,
         timeEntries.pendingClockOut != null
             ? 'Your time-out request is already pending approval.'
-            : 'Submit a time-in request for today before timing out.',
+            : 'Time in for today before timing out.',
       );
       return;
     }
@@ -464,8 +471,13 @@ class _EmployeeTimeInOutScreenState extends State<EmployeeTimeInOutScreen>
     final hasStaleOpen = timeEntries.hasStaleOpenEntry;
     final staleOpenDate = hasStaleOpen ? active?.workDate : null;
     final clockInBlocked = canClockIn && clockInBlockReason != null;
-    final canSubmitTimeIn =
-        canClockIn && clockInWindowOpen && !_clockRequestsLocked;
+    final canSubmitTimeIn = canClockIn && clockInWindowOpen;
+    final timeInLabel = _timeInNeedsQrScan ? 'Scan QR to time in' : 'Time in';
+    final timeInHint = _timeInNeedsQrScan
+        ? 'Scan your company\'s time-in QR code. Time in saves immediately.'
+        : 'Tap Time in when your shift starts. It saves immediately.';
+    final staleTimeOutLocked =
+        _clockRequestsLocked && canClockOutStale && !canSubmitTimeIn;
     final canSubmitStaleTimeOut = canClockOutStale && !_clockRequestsLocked;
     final pendingIn = timeEntries.pendingClockIn;
     final pendingOut = timeEntries.pendingClockOut;
@@ -502,7 +514,8 @@ class _EmployeeTimeInOutScreenState extends State<EmployeeTimeInOutScreen>
             subtitle: company == null
                 ? 'Select a company to record your attendance.'
                 : 'Record attendance for ${company.name}. '
-                      'Time in requires approval. Time out saves immediately.',
+                      '${_timeInNeedsQrScan ? 'Scan the company QR code to time in. ' : ''}'
+                      'Time in and time out save immediately.',
             trailing: IconButton(
               tooltip: 'Refresh',
               onPressed: company == null ? null : _manualRefresh,
@@ -523,10 +536,10 @@ class _EmployeeTimeInOutScreenState extends State<EmployeeTimeInOutScreen>
                 ),
               ),
               child: Text(
-                'Requests locked after $_clockDeclineCount/'
-                '${StaffAssignment.clockDeclineLimit} declines. '
-                'Ask an admin or super admin to edit your time card settings '
-                'or unlock your clock requests.',
+                'Time-out correction requests locked after '
+                '$_clockDeclineCount/${StaffAssignment.clockDeclineLimit} '
+                'declines. Ask an admin or super admin to edit your time card '
+                'settings or unlock your clock requests.',
                 style: Theme.of(context).textTheme.bodySmall?.copyWith(
                   color: AppColors.error,
                   fontWeight: FontWeight.w600,
@@ -611,9 +624,9 @@ class _EmployeeTimeInOutScreenState extends State<EmployeeTimeInOutScreen>
               child: Text(
                 'You forgot to time out on '
                 '${_formatWorkDateLabel(staleOpenDate)}. '
-                'This day earns no salary until corrected. You can still request time in for today. Submit a time-out correction '
-                'for that prior day when you can — admin should approve the '
-                'prior time-out before approving today\'s time-in.',
+                'This day earns no salary until corrected. You can still time '
+                'in for today. Submit a time-out correction for that prior '
+                'day when you can.',
                 style: Theme.of(context).textTheme.bodySmall?.copyWith(
                   color: AppColors.warning,
                   fontWeight: FontWeight.w600,
@@ -635,7 +648,7 @@ class _EmployeeTimeInOutScreenState extends State<EmployeeTimeInOutScreen>
               foregroundColor: !canSubmitTimeIn && canClockOut
                   ? Colors.white
                   : null,
-              label: _clockRequestsLocked && !clockedInToday
+              label: staleTimeOutLocked
                   ? 'Requests locked'
                   : pendingOut != null && !canSubmitTimeIn
                   ? 'Time out pending'
@@ -646,7 +659,7 @@ class _EmployeeTimeInOutScreenState extends State<EmployeeTimeInOutScreen>
                         ? 'Completed for today'
                         : clockInBlocked
                         ? 'Time in locked'
-                        : 'Request time in'
+                        : timeInLabel
                   : canClockOut
                   ? hasStaleOpen && staleOpenDate != null
                         ? 'Request prior day time out'
@@ -657,12 +670,12 @@ class _EmployeeTimeInOutScreenState extends State<EmployeeTimeInOutScreen>
                   ? 'Completed for today'
                   : clockInBlocked
                   ? 'Time in locked'
-                  : 'Request time in',
+                  : timeInLabel,
               isLoading: timeEntries.isSaving,
               onPressed:
                   company == null ||
                       timeEntries.isSaving ||
-                      (_clockRequestsLocked && !clockedInToday)
+                      staleTimeOutLocked
                   ? null
                   : canSubmitTimeIn && !clockInBlocked
                   ? _clockIn
@@ -701,8 +714,8 @@ class _EmployeeTimeInOutScreenState extends State<EmployeeTimeInOutScreen>
             Text(
               company == null
                   ? 'Open a company from Switch company before clocking in.'
-                  : _clockRequestsLocked
-                  ? 'New time in/out requests are locked until an admin '
+                  : staleTimeOutLocked
+                  ? 'Time-out correction requests are locked until an admin '
                         'or super admin edits your time card settings.'
                   : pendingOut != null
                   ? pendingIn != null
@@ -710,17 +723,14 @@ class _EmployeeTimeInOutScreenState extends State<EmployeeTimeInOutScreen>
                         : 'Time-out request at ${pendingOut.requestedAtLabel} is waiting for approval.'
                   : canSubmitTimeIn
                   ? hasStaleOpen && staleOpenDate != null
-                        ? 'Request time in for today. You can also '
-                              'submit a time-out for '
+                        ? '$timeInHint You can also submit a time-out for '
                               '${_formatWorkDateLabel(staleOpenDate)} '
                               'using the button below.'
-                        : 'Submit time in with a required note. It saves only after approval.'
+                        : timeInHint
                   : canClockOut
                   ? hasStaleOpen && staleOpenDate != null
                         ? 'Submit a time-out request for '
-                              '${_formatWorkDateLabel(staleOpenDate)}. '
-                              'You can also request time in for today — '
-                              'admin should approve the prior time-out first.'
+                              '${_formatWorkDateLabel(staleOpenDate)}.'
                         : pendingIn != null
                         ? 'Time in must be approved before you can clock out.'
                         : 'Tap Time out when your shift ends. It saves immediately without approval.'
@@ -738,7 +748,7 @@ class _EmployeeTimeInOutScreenState extends State<EmployeeTimeInOutScreen>
                         'Time in is locked right now.'
                   : completedToday
                   ? 'You already finished attendance for today.'
-                  : 'Submit time in with a required note. It saves only after approval.',
+                  : timeInHint,
               textAlign: TextAlign.center,
               style: Theme.of(context).textTheme.bodySmall?.copyWith(
                 fontSize: density.captionSize,

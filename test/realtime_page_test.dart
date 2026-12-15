@@ -1,6 +1,5 @@
 import 'dart:async';
 
-
 import 'package:flutter/widgets.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -37,8 +36,6 @@ class _Page extends StatefulWidget {
 
 class _PageState extends State<_Page> with RealtimePage {
   @override
-  Duration? get desktopRefreshInterval => const Duration(seconds: 5);
-  @override
   List<String> get realtimePaths => const [];
   @override
   Stream<void> get realtimeChanges => widget.events;
@@ -49,7 +46,7 @@ class _PageState extends State<_Page> with RealtimePage {
 }
 
 void main() {
-  testWidgets('desktop polling refreshes and stops while hidden', (tester) async {
+  testWidgets('refreshes once on connect and never on a timer', (tester) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.windows;
     addTearDown(() => debugDefaultTargetPlatformOverride = null);
     final auth = _Auth();
@@ -58,24 +55,29 @@ void main() {
       value: auth,
       child: TickerMode(
         enabled: visible,
-        child: _Page(events: const Stream.empty(), refresh: () async { calls++; }),
+        child: _Page(
+          events: const Stream.empty(),
+          refresh: () async {
+            calls++;
+          },
+        ),
       ),
     );
     await tester.pumpWidget(app(true));
-    await tester.pump(const Duration(milliseconds: 1));
+    await tester.pump(const Duration(milliseconds: 300));
     expect(calls, 1);
-    await tester.pump(const Duration(seconds: 5));
-    expect(calls, 2);
+    await tester.pump(const Duration(seconds: 30));
+    expect(calls, 1);
     await tester.pumpWidget(app(false));
     await tester.pump(const Duration(seconds: 10));
-    expect(calls, 2);
+    expect(calls, 1);
     await tester.pumpWidget(app(true));
-    await tester.pump(const Duration(milliseconds: 1));
-    expect(calls, 3);
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(calls, 2);
     auth.signOut();
     await tester.pump();
     await tester.pump(const Duration(seconds: 10));
-    expect(calls, 3);
+    expect(calls, 2);
     await tester.pumpWidget(const SizedBox());
     auth.dispose();
     debugDefaultTargetPlatformOverride = null;

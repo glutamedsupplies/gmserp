@@ -37,6 +37,7 @@ class TimeCardTableRow {
     required this.timeOut,
     required this.duration,
     required this.status,
+    this.isEarlyOut = false,
     this.employeeId = '',
     this.employeeName = '',
     this.isToday = false,
@@ -50,12 +51,20 @@ class TimeCardTableRow {
   final String timeOut;
   final String duration;
   final String status;
+  final bool isEarlyOut;
   final String employeeId;
   final String employeeName;
   final bool isToday;
   final bool hasData;
 
   bool get hasEmployee => employeeName.trim().isNotEmpty;
+
+  String get statusLabel {
+    if (!isEarlyOut) return status;
+    if (status == 'Late') return 'Late · Early Out';
+    if (status == 'Present') return 'Present · Early Out';
+    return status;
+  }
 }
 
 /// Leave days shown on the time card table for the filtered period.
@@ -124,6 +133,42 @@ String periodSubtitle(TimeCardPeriodFilter filter, DateTime now) {
   }
 }
 
+/// First and last calendar day covered by [filter] around [date].
+({DateTime start, DateTime end}) periodBounds(
+  TimeCardPeriodFilter filter,
+  DateTime date,
+) {
+  final lastDay = DateTime(date.year, date.month + 1, 0).day;
+  DateTime day(int d) => DateTime(date.year, date.month, d);
+  switch (filter) {
+    case TimeCardPeriodFilter.daily:
+      return (start: day(date.day), end: day(date.day));
+    case TimeCardPeriodFilter.last15Days:
+      return (start: day(1), end: day(15));
+    case TimeCardPeriodFilter.days16ToEnd:
+      return (start: day(16), end: day(lastDay));
+    case TimeCardPeriodFilter.wholeMonth:
+      return (start: day(1), end: day(lastDay));
+  }
+}
+
+/// e.g. `time_card_Juan_Dela_Cruz_2026-09-01_to_2026-09-15.png`.
+String timeCardPngFileName({
+  required String employeeName,
+  required TimeCardPeriodFilter filter,
+  required DateTime periodDate,
+}) {
+  final name = employeeName
+      .trim()
+      .replaceAll(RegExp(r'[^A-Za-z0-9]+'), '_')
+      .replaceAll(RegExp(r'^_+|_+$'), '');
+  final bounds = periodBounds(filter, periodDate);
+  final start = formatWorkDate(bounds.start);
+  final end = formatWorkDate(bounds.end);
+  final range = start == end ? start : '${start}_to_$end';
+  return 'time_card_${name.isEmpty ? 'employee' : name}_$range.png';
+}
+
 List<DateTime> _datesForFilter(TimeCardPeriodFilter filter, DateTime now) {
   switch (filter) {
     case TimeCardPeriodFilter.daily:
@@ -162,6 +207,12 @@ AttendanceStatus resolveAttendanceStatus({
 }) {
   final workDate = formatWorkDate(date);
   final dayStart = DateTime(date.year, date.month, date.day);
+  employeeSchedule = scheduleForEmployeeDate(
+    date: date,
+    userId: employeeId,
+    overrides: dayOverrides,
+    weeklySchedule: employeeSchedule,
+  );
   final todayStart = DateTime(now.year, now.month, now.day);
 
   final regularWorkDay = isEmployeeRegularWorkDay(
@@ -176,6 +227,24 @@ AttendanceStatus resolveAttendanceStatus({
         workDate: workDate,
       )) {
     return AttendanceStatus.emergency;
+  }
+
+  if (!regularWorkDay &&
+      isEmployeePioneeringLeave(
+        overrides: dayOverrides,
+        userId: employeeId,
+        workDate: workDate,
+      )) {
+    return AttendanceStatus.pioneeringLeave;
+  }
+
+  if (!regularWorkDay &&
+      isEmployeeUnpaidLeave(
+        overrides: dayOverrides,
+        userId: employeeId,
+        workDate: workDate,
+      )) {
+    return AttendanceStatus.onLeave;
   }
 
   if (!regularWorkDay && hasLeaveOnDate(leaves: leaves, workDate: workDate)) {
@@ -252,6 +321,16 @@ TimeCardTableRow _rowForDate({
     dayOverrides: dayOverrides,
     employeeId: employeeId,
   );
+  final isEarlyOut =
+      (status == AttendanceStatus.present || status == AttendanceStatus.late) &&
+      _hasEarlyOut(
+        date: date,
+        entries: entries,
+        schedule: schedule,
+        employeeSchedule: employeeSchedule,
+        dayOverrides: dayOverrides,
+        employeeId: employeeId,
+      );
 
   if (entries.isEmpty) {
     return TimeCardTableRow(
@@ -262,6 +341,7 @@ TimeCardTableRow _rowForDate({
       timeOut: '—',
       duration: '—',
       status: status.label,
+      isEarlyOut: false,
       employeeId: employeeId,
       employeeName: employeeName,
       isToday: isToday,
@@ -277,6 +357,7 @@ TimeCardTableRow _rowForDate({
       now: now,
       isToday: isToday,
       status: status,
+      isEarlyOut: isEarlyOut,
       employeeId: employeeId,
       employeeName: employeeName,
     );
@@ -306,6 +387,7 @@ TimeCardTableRow _rowForDate({
         ? '?'
         : formatDurationShort(sumEntriesDuration(entries, now)),
     status: status.label,
+    isEarlyOut: isEarlyOut,
     employeeId: employeeId,
     employeeName: employeeName,
     isToday: isToday,
@@ -320,6 +402,7 @@ TimeCardTableRow _rowForSessions({
   required DateTime now,
   required bool isToday,
   required AttendanceStatus status,
+  bool isEarlyOut = false,
   String employeeId = '',
   String employeeName = '',
 }) {
@@ -337,6 +420,7 @@ TimeCardTableRow _rowForSessions({
         ? '?'
         : formatDurationShort(entryDuration(entry, now)),
     status: status.label,
+    isEarlyOut: isEarlyOut,
     employeeId: employeeId,
     employeeName: employeeName,
     isToday: isToday,
@@ -389,6 +473,17 @@ List<TimeCardTableRow> buildTimeCardTableRows({
         ),
       );
     } else {
+      final isEarlyOut =
+          (status == AttendanceStatus.present ||
+              status == AttendanceStatus.late) &&
+          _hasEarlyOut(
+            date: dates.first,
+            entries: todayEntries,
+            schedule: schedule,
+            employeeSchedule: employeeSchedule,
+            dayOverrides: dayOverrides,
+            employeeId: employeeId,
+          );
       final sorted = [...todayEntries]
         ..sort((a, b) => a.timeIn.compareTo(b.timeIn));
       for (final entry in sorted) {
@@ -400,6 +495,9 @@ List<TimeCardTableRow> buildTimeCardTableRows({
             now: now,
             isToday: isViewingToday,
             status: status,
+            isEarlyOut: isEarlyOut,
+            employeeId: employeeId,
+            employeeName: '',
           ),
         );
       }
@@ -508,6 +606,7 @@ List<TimeCardTableRow> buildStaffTimeCardTableRows({
           timeOut: row.timeOut,
           duration: row.duration,
           status: row.status,
+          isEarlyOut: row.isEarlyOut,
           employeeId: member.userId,
           employeeName: member.username,
           isToday: row.isToday,
@@ -523,4 +622,52 @@ List<TimeCardTableRow> buildStaffTimeCardTableRows({
     return a.employeeName.toLowerCase().compareTo(b.employeeName.toLowerCase());
   });
   return rows;
+}
+
+bool _hasEarlyOut({
+  required DateTime date,
+  required List<TimeEntry> entries,
+  required TimeCardSchedule schedule,
+  required EmployeeWeeklySchedule? employeeSchedule,
+  required List<EmployeeDayScheduleOverride> dayOverrides,
+  required String employeeId,
+}) {
+  if (entries.isEmpty || entries.any((entry) => entry.timeOut == null)) {
+    return false;
+  }
+
+  DateTime? latestTimeOut;
+  for (final entry in entries) {
+    final timeOut = entry.timeOut!;
+    if (latestTimeOut == null || timeOut.isAfter(latestTimeOut)) {
+      latestTimeOut = timeOut;
+    }
+  }
+  if (latestTimeOut == null) return false;
+
+  final dateSchedule = scheduleForEmployeeDate(
+    date: date,
+    userId: employeeId,
+    overrides: dayOverrides,
+    weeklySchedule: employeeSchedule,
+  );
+  final shift = dateSchedule?.forDate(date);
+  final shiftEnd = shift != null && shift.isWorkDay
+      ? shift.timeOutOn(date)
+      : schedule
+            .shiftStartOn(date)
+            .add(
+              Duration(
+                minutes:
+                    schedule.paidWorkMinutes +
+                    (schedule.breakMinutes < 0 ? 0 : schedule.breakMinutes),
+              ),
+            );
+  return earlyOutMinutesToShiftEnd(
+        date: date,
+        timeOut: latestTimeOut,
+        shiftEnd: shiftEnd,
+        globalSchedule: schedule,
+      ) >
+      0;
 }

@@ -62,28 +62,31 @@ class _RoleDashboardScreenState extends State<RoleDashboardScreen>
         case UserRole.employee:
           final company = companies.selectedCompany;
           if (company != null) {
-            await companies.loadMyAssignment(
-              companyId: company.id,
-              userId: user.id,
-            );
-            if (!mounted) return;
-            await time.loadDetailsForCompany(user: user, company: company);
+            await Future.wait([
+              companies.loadMyAssignment(
+                companyId: company.id,
+                userId: user.id,
+              ),
+              time.loadDetailsForCompany(user: user, company: company),
+            ]);
           }
           break;
         case UserRole.admin:
           final company = companies.selectedCompany;
           if (company != null) {
-            await companies.loadMyAssignment(
-              companyId: company.id,
-              userId: user.id,
-            );
-            await companies.loadStaff(company.id);
-            await companies.loadCompanyUsers(company.id);
+            await Future.wait([
+              companies.loadMyAssignment(
+                companyId: company.id,
+                userId: user.id,
+              ),
+              companies
+                  .loadStaff(company.id)
+                  .then((_) => companies.loadStaffUsers()),
+            ]);
           }
           break;
         case UserRole.superAdmin:
-          await companies.loadCompanies();
-          await companies.loadUsers();
+          await Future.wait([companies.loadCompanies(), companies.loadUsers()]);
           break;
         case UserRole.user:
           break;
@@ -186,7 +189,7 @@ class _RoleDashboardScreenState extends State<RoleDashboardScreen>
         metrics: [
           _Metric('Today', formatDurationShort(time.todayWorked)),
           _Metric('This week', formatDurationShort(time.weekWorked)),
-          _Metric('This month', formatDurationShort(time.monthWorked)),
+          _Metric('This cut-off', formatDurationShort(time.cutoffWorked)),
         ],
         cta: 'Open time in / out',
         onTap: () => _go(AppRoutes.employeeTimeInOut),

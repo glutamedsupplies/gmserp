@@ -203,6 +203,24 @@ class CompanyProvider extends ChangeNotifier {
     }
   }
 
+  /// Accounts of the loaded [staff] only (for their roles), merged into
+  /// [users]; screens that list every user call [loadUsers] instead.
+  Future<void> loadStaffUsers() async {
+    try {
+      final loaded = await _users.getUsers(staff.map((m) => m.userId));
+      final byId = {
+        for (final user in users) user.id: user,
+        for (final user in loaded) user.id: user,
+      };
+      users = byId.values.toList()
+        ..sort((a, b) => a.username.compareTo(b.username));
+      notifyListeners();
+    } catch (_) {
+      errorMessage = 'Unable to load users.';
+      notifyListeners();
+    }
+  }
+
   Future<void> loadUsersPage() async {
     if (!isRealtimeRefresh) isLoading = true;
     errorMessage = null;
@@ -687,11 +705,8 @@ class CompanyProvider extends ChangeNotifier {
       }
       resolvedCompany ??= selectedCompany;
 
-      if (users.isEmpty) {
-        await loadUsers();
-      }
-
-      final employee = userById(userId);
+      final employee =
+          userById(userId) ?? (await _users.getUsers([userId])).firstOrNull;
       final employeeName = member?.username.isNotEmpty == true
           ? member!.username
           : (employee?.username ?? member?.email ?? 'Employee');
@@ -707,10 +722,8 @@ class CompanyProvider extends ChangeNotifier {
           recipientIds.add(staffMember.userId);
         }
       }
-      for (final user in users) {
-        if (user.role == UserRole.superAdmin) {
-          recipientIds.add(user.id);
-        }
+      for (final user in await _users.listByRole(UserRole.superAdmin)) {
+        recipientIds.add(user.id);
       }
 
       await _companies.saveStaffTimeCardProfile(

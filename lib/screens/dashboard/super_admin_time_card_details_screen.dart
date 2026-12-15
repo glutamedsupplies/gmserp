@@ -10,6 +10,7 @@ import '../../core/utils/snackbar_helper.dart';
 import '../../models/employee_day_schedule_override.dart';
 import '../../models/leave_request.dart';
 import '../../models/company_model.dart';
+import '../../models/loaded_periods.dart';
 import '../../models/staff_assignment.dart';
 import '../../models/time_card_table.dart';
 import '../../models/time_card_salary.dart';
@@ -26,6 +27,7 @@ import '../../services/time_entry_repository.dart';
 import '../../widgets/app_loading_card.dart';
 import '../../widgets/compact_page.dart';
 import '../../widgets/dashboard_scaffold.dart';
+import '../../widgets/load_older_prompt.dart';
 import '../../widgets/time_card_month_filter.dart';
 import '../../widgets/time_card_report_table.dart';
 import 'time_card_png_preview_screen.dart';
@@ -52,9 +54,6 @@ class _SuperAdminTimeCardDetailsScreenState
   ];
 
   @override
-  Duration? get desktopRefreshInterval => const Duration(seconds: 5);
-
-  @override
   Future<void> refreshRealtimeData() async {
     final companies = context.read<CompanyProvider>();
     await companies.loadCompanies();
@@ -64,8 +63,8 @@ class _SuperAdminTimeCardDetailsScreenState
       _isSuperAdmin(context.read<AuthProvider>().user?.role),
     );
     if (company == null) return;
-    await companies.loadUsers();
     await companies.loadStaff(company.id);
+    await companies.loadStaffUsers();
     if (!mounted) return;
     _loadedCompanyId = null;
     await _loadCompanyData(company.id, companyDocumentId: company.firestoreId);
@@ -85,7 +84,10 @@ class _SuperAdminTimeCardDetailsScreenState
   List<LeaveRequest> _companyLeaves = [];
   List<EmployeeDayScheduleOverride> _companyDayOverrides = [];
 
-  TimeCardPeriodFilter _periodFilter = TimeCardPeriodFilter.wholeMonth;
+  final _periods = LoadedPeriods();
+  bool _loadingPeriod = false;
+
+  TimeCardPeriodFilter _periodFilter = cutoffFilterFor(DateTime.now());
   DateTime _viewDate = DateTime(
     DateTime.now().year,
     DateTime.now().month,
@@ -134,8 +136,8 @@ class _SuperAdminTimeCardDetailsScreenState
 
     final company = companies.selectedCompany;
     if (company == null) return;
-    companies.loadUsers();
     await companies.loadStaff(company.id);
+    companies.loadStaffUsers();
     await _loadCompanyData(company.id, companyDocumentId: company.firestoreId);
   }
 
@@ -163,8 +165,8 @@ class _SuperAdminTimeCardDetailsScreenState
     });
 
     final companies = context.read<CompanyProvider>();
-    companies.loadUsers();
     await companies.loadStaff(companyId);
+    companies.loadStaffUsers();
     await _loadCompanyData(companyId, companyDocumentId: company?.firestoreId);
   }
 
@@ -184,6 +186,7 @@ class _SuperAdminTimeCardDetailsScreenState
     String companyId, {
     String? companyDocumentId,
   }) async {
+    if (!mounted) return;
     if (_loadedCompanyId == companyId && _companyEntries.isNotEmpty) return;
     setState(() {
       if (!isRealtimeRefresh) _loading = true;
@@ -191,28 +194,23 @@ class _SuperAdminTimeCardDetailsScreenState
       _loadedCompanyId = companyId;
     });
 
+    _periods.useOwner(companyId);
+    final range = defaultLoadRange(DateTime.now());
+    _periods.add(range.start, range.end);
+
     try {
       final results = await Future.wait([
-        _timeEntriesRepo.listByCompanyId(
-          companyId,
-          companyDocumentId: companyDocumentId,
-        ),
+        _fetchLoadedPeriods(companyId, companyDocumentId),
         _leaveRepo.listByCompanyId(companyId),
+        _dayOverrideRepo
+            .listByCompanyId(companyId, companyDocumentId: companyDocumentId)
+            .catchError((Object _) => <EmployeeDayScheduleOverride>[]),
       ]);
-      List<EmployeeDayScheduleOverride> dayOverrides = [];
-      try {
-        dayOverrides = await _dayOverrideRepo.listByCompanyId(
-          companyId,
-          companyDocumentId: companyDocumentId,
-        );
-      } catch (_) {
-        dayOverrides = [];
-      }
       if (!mounted || _loadedCompanyId != companyId) return;
       setState(() {
         _companyEntries = results[0] as List<TimeEntry>;
         _companyLeaves = results[1] as List<LeaveRequest>;
-        _companyDayOverrides = dayOverrides;
+        _companyDayOverrides = results[2] as List<EmployeeDayScheduleOverride>;
         _loading = false;
       });
     } catch (_) {
@@ -224,6 +222,54 @@ class _SuperAdminTimeCardDetailsScreenState
         _loading = false;
         _error = 'Unable to load employee time cards for this company.';
       });
+    }
+  }
+
+  Future<List<TimeEntry>> _fetchLoadedPeriods(
+    String companyId,
+    String? companyDocumentId,
+  ) async {
+    final batches = await Future.wait([
+      for (final range in _periods.ranges)
+        _timeEntriesRepo.listForCompanyPeriod(
+          companyId,
+          companyDocumentId: companyDocumentId,
+          start: parseWorkDateString(range.start)!,
+          end: parseWorkDateString(range.end)!,
+        ),
+    ]);
+    return {
+      for (final batch in batches)
+        for (final entry in batch) entry.id: entry,
+    }.values.toList();
+  }
+
+  /// Downloads one older period the user asked for and keeps it loaded.
+  Future<void> _loadPeriod(CompanyModel company, DateRange bounds) async {
+    if (_loadingPeriod) return;
+    setState(() => _loadingPeriod = true);
+    try {
+      final entries = await _timeEntriesRepo.listForCompanyPeriod(
+        company.id,
+        companyDocumentId: company.firestoreId,
+        start: bounds.start,
+        end: bounds.end,
+      );
+      if (!mounted || _loadedCompanyId != company.id) return;
+      _periods.add(bounds.start, bounds.end);
+      final ids = {for (final entry in entries) entry.id};
+      setState(() {
+        _companyEntries = [
+          ...entries,
+          ..._companyEntries.where((entry) => !ids.contains(entry.id)),
+        ];
+      });
+    } catch (_) {
+      if (mounted) {
+        SnackBarHelper.showError(context, 'Could not load that period.');
+      }
+    } finally {
+      if (mounted) setState(() => _loadingPeriod = false);
     }
   }
 
@@ -251,7 +297,11 @@ class _SuperAdminTimeCardDetailsScreenState
                 m.email.toLowerCase().contains(query);
           }).toList();
 
-    return filtered.map((member) {
+    return _sourcesForMembers(filtered);
+  }
+
+  List<StaffTimeCardSource> _sourcesForMembers(List<StaffAssignment> members) {
+    return members.map((member) {
       return StaffTimeCardSource(
         userId: member.userId,
         username: member.username,
@@ -272,6 +322,14 @@ class _SuperAdminTimeCardDetailsScreenState
 
   List<TimeCardTableRow> _filteredRows(List<TimeCardTableRow> rows) {
     if (_statusFilter == 'All') return rows;
+    if (_statusFilter == 'Early Out') {
+      return rows.where((row) => row.isEarlyOut).toList();
+    }
+    if (_statusFilter == 'Late & Early Out') {
+      return rows
+          .where((row) => row.status == 'Late' && row.isEarlyOut)
+          .toList();
+    }
     return rows.where((row) => row.status == _statusFilter).toList();
   }
 
@@ -320,6 +378,7 @@ class _SuperAdminTimeCardDetailsScreenState
       namesByUserId: names,
       entriesByUserId: entriesByUser,
       weeklySchedulesByUserId: weeklySchedules,
+      dayOverrides: _companyDayOverrides,
       globalSchedule: globalSchedule,
     );
     final leaveYtdByUser = leaveDaysYtdByUserId(
@@ -344,6 +403,85 @@ class _SuperAdminTimeCardDetailsScreenState
           salaryBreakdowns: salaryBreakdowns,
           leaveDaysYtdByUserId: leaveYtdByUser,
           highlightEmployeeId: _employeeFilterId,
+        ),
+      ),
+    );
+  }
+
+  void _openAllEmployeeSalaries({
+    required CompanyModel company,
+    required List<StaffAssignment> staff,
+    required DateTime now,
+    required TimeCardSchedule globalSchedule,
+  }) {
+    final allSources = _sourcesForMembers(staff);
+    final rows = buildStaffTimeCardTableRows(
+      staff: allSources,
+      filter: _periodFilter,
+      now: now,
+      viewDate: _viewDate,
+      schedule: globalSchedule,
+    );
+    final rowsByEmployee = <String, List<TimeCardTableRow>>{};
+    for (final row in rows) {
+      rowsByEmployee.putIfAbsent(row.employeeId, () => []).add(row);
+    }
+
+    final breakdowns =
+        [
+          for (final member in staff)
+            computeEmployeeSalaryBreakdown(
+              employeeId: member.userId,
+              employeeName: member.username,
+              dailyRate: member.timeCardProfile.dailyRate,
+              rateHistory: member.timeCardProfile.rateHistory,
+              rows: rowsByEmployee[member.userId] ?? const [],
+              entries: _companyEntries
+                  .where((entry) => entry.userId == member.userId)
+                  .toList(),
+              weeklySchedule: member.timeCardProfile.weeklySchedule,
+              dayOverrides: overridesForUser(
+                overrides: _companyDayOverrides,
+                userId: member.userId,
+              ),
+              globalSchedule: globalSchedule,
+            ),
+        ]..sort(
+          (a, b) => a.employeeName.toLowerCase().compareTo(
+            b.employeeName.toLowerCase(),
+          ),
+        );
+
+    final leaveYtdByUser = leaveDaysYtdByUserId(
+      dayOverrides: _companyDayOverrides,
+      leaves: _companyLeaves,
+      userIds: breakdowns.map((item) => item.employeeId),
+      year: _viewDate.year,
+    );
+    final totalHours = formatDurationShort(
+      totalDurationForRows(
+        _companyEntries,
+        _periodFilter,
+        now,
+        viewDate: _viewDate,
+      ),
+    );
+
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => TimeCardPngPreviewScreen(
+          employeeName: 'Salary Summary - All employees',
+          employeeEmail: '',
+          companyName: company.name,
+          companyId: company.companyId,
+          filter: _periodFilter,
+          rows: rows,
+          totalHours: totalHours,
+          periodDate: _viewDate,
+          generatedAt: now,
+          salaryBreakdowns: breakdowns,
+          leaveDaysYtdByUserId: leaveYtdByUser,
+          showSalarySummary: true,
         ),
       ),
     );
@@ -448,6 +586,16 @@ class _SuperAdminTimeCardDetailsScreenState
       userId: selectedMember.userId,
       workDate: row.workDate,
     );
+    var markAsUnpaidLeave = isEmployeeUnpaidLeave(
+      overrides: _companyDayOverrides,
+      userId: selectedMember.userId,
+      workDate: row.workDate,
+    );
+    var markAsPioneeringLeave = isEmployeePioneeringLeave(
+      overrides: _companyDayOverrides,
+      userId: selectedMember.userId,
+      workDate: row.workDate,
+    );
     var regularWorkDay = isEmployeeRegularWorkDay(
       overrides: _companyDayOverrides,
       userId: selectedMember.userId,
@@ -464,6 +612,19 @@ class _SuperAdminTimeCardDetailsScreenState
       }
     }
     String? noteError;
+    DayShiftSchedule? savedShift;
+    for (final override in _companyDayOverrides) {
+      if (override.userId == selectedMember.userId &&
+          override.workDate == row.workDate) {
+        savedShift = override.shift;
+      }
+    }
+    var customSchedule = savedShift != null;
+    var dateShift =
+        (savedShift ??
+                selectedMember.timeCardProfile.weeklySchedule.forDate(workDate))
+            .copyWith(isWorkDay: true);
+    var scheduleOnly = false;
 
     final currentSummary = baselineTimeIn == null
         ? 'No prior record on file'
@@ -528,6 +689,8 @@ class _SuperAdminTimeCardDetailsScreenState
                             scheduledOff ||
                             markAsDayOff ||
                             markAsEmergency ||
+                            markAsUnpaidLeave ||
+                            markAsPioneeringLeave ||
                             regularWorkDay))
                       SwitchListTile(
                         contentPadding: EdgeInsets.zero,
@@ -545,6 +708,8 @@ class _SuperAdminTimeCardDetailsScreenState
                                   regularWorkDay = true;
                                   markAsDayOff = false;
                                   markAsEmergency = false;
+                                  markAsUnpaidLeave = false;
+                                  markAsPioneeringLeave = false;
                                   noteError = null;
                                 }
                               }),
@@ -570,7 +735,11 @@ class _SuperAdminTimeCardDetailsScreenState
                                 regularWorkDay = false;
                                 restoreOnly = false;
                               }
-                              if (value) markAsEmergency = false;
+                              if (value) {
+                                markAsEmergency = false;
+                                markAsUnpaidLeave = false;
+                                markAsPioneeringLeave = false;
+                              }
                             }),
                     ),
                     SwitchListTile(
@@ -578,7 +747,8 @@ class _SuperAdminTimeCardDetailsScreenState
                       contentPadding: EdgeInsets.zero,
                       title: const Text('Mark this day as emergency leave'),
                       subtitle: const Text(
-                        'Full daily pay with zero deduction. Applies only to this date.',
+                        'No salary is paid. Applies only to this date and '
+                        'removes its time in and time out.',
                       ),
                       value: markAsEmergency,
                       onChanged: saving
@@ -589,10 +759,87 @@ class _SuperAdminTimeCardDetailsScreenState
                                 regularWorkDay = false;
                                 restoreOnly = false;
                               }
-                              if (value) markAsDayOff = false;
+                              if (value) {
+                                markAsDayOff = false;
+                                markAsUnpaidLeave = false;
+                                markAsPioneeringLeave = false;
+                              }
                               noteError = null;
                             }),
                     ),
+                    if (asSuperAdmin)
+                      SwitchListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Mark this day as unpaid leave'),
+                        subtitle: const Text(
+                          'Adds leave directly without a request. No salary is paid, and attendance times are removed.',
+                        ),
+                        value: markAsUnpaidLeave,
+                        onChanged: saving
+                            ? null
+                            : (value) => setStateDialog(() {
+                                markAsUnpaidLeave = value;
+                                if (value) {
+                                  regularWorkDay = false;
+                                  restoreOnly = false;
+                                  markAsDayOff = false;
+                                  markAsEmergency = false;
+                                  markAsPioneeringLeave = false;
+                                  customSchedule = false;
+                                  scheduleOnly = false;
+                                  noteError = null;
+                                }
+                              }),
+                      ),
+                    if (asSuperAdmin)
+                      SwitchListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Mark this day as Pioneering Leave'),
+                        subtitle: const Text(
+                          'Adds paid leave directly without a request. Pays the full daily rate and removes attendance times.',
+                        ),
+                        value: markAsPioneeringLeave,
+                        onChanged: saving
+                            ? null
+                            : (value) => setStateDialog(() {
+                                markAsPioneeringLeave = value;
+                                if (value) {
+                                  regularWorkDay = false;
+                                  restoreOnly = false;
+                                  markAsDayOff = false;
+                                  markAsEmergency = false;
+                                  markAsUnpaidLeave = false;
+                                  customSchedule = false;
+                                  scheduleOnly = false;
+                                }
+                              }),
+                      ),
+                    if (markAsPioneeringLeave)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Text(
+                          'Status will show as Pioneering Leave for ${row.workDate}. Full daily rate will be paid.',
+                          style: Theme.of(context).textTheme.bodySmall
+                              ?.copyWith(
+                                color: AppColors.warning,
+                                fontWeight: FontWeight.w600,
+                              ),
+                        ),
+                      ),
+                    if (markAsUnpaidLeave)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Text(
+                          'Status will show as On Leave for ${row.workDate}.',
+                          style: Theme.of(context).textTheme.bodySmall
+                              ?.copyWith(
+                                color: AppColors.warning,
+                                fontWeight: FontWeight.w600,
+                              ),
+                        ),
+                      ),
                     if (markAsEmergency)
                       TextFormField(
                         initialValue: emergencyNote,
@@ -608,7 +855,8 @@ class _SuperAdminTimeCardDetailsScreenState
                     if (markAsDayOff) ...[
                       const SizedBox(height: 4),
                       Text(
-                        'Status will show as Off for this date only.',
+                        'Status will show as Off for this date only. '
+                        'Its time in and time out will be removed.',
                         style: Theme.of(context).textTheme.bodySmall?.copyWith(
                           color: AppColors.warning,
                           fontWeight: FontWeight.w600,
@@ -618,7 +866,106 @@ class _SuperAdminTimeCardDetailsScreenState
                     ] else ...[
                       const Divider(height: 20),
                     ],
-                    if (!restoreOnly && !markAsDayOff && !markAsEmergency) ...[
+                    if (asSuperAdmin &&
+                        !markAsDayOff &&
+                        !markAsEmergency &&
+                        !markAsUnpaidLeave &&
+                        !markAsPioneeringLeave) ...[
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Use custom schedule for this date'),
+                        subtitle: Text(
+                          'Applies only to ${row.workDate}. Weekly schedule stays unchanged. '
+                          'Turn off to use the weekly hours again.',
+                        ),
+                        value: customSchedule,
+                        onChanged: saving
+                            ? null
+                            : (value) => setStateDialog(() {
+                                customSchedule = value;
+                                scheduleOnly = true;
+                              }),
+                      ),
+                      if (customSchedule) ...[
+                        ListTile(
+                          contentPadding: EdgeInsets.zero,
+                          title: const Text('Scheduled time in'),
+                          trailing: Text(dateShift.timeInLabel),
+                          onTap: saving
+                              ? null
+                              : () async {
+                                  final picked = await showTimePicker(
+                                    context: dialogContext,
+                                    initialTime: TimeOfDay(
+                                      hour: dateShift.timeInHour,
+                                      minute: dateShift.timeInMinute,
+                                    ),
+                                  );
+                                  if (picked == null ||
+                                      !dialogContext.mounted) {
+                                    return;
+                                  }
+                                  setStateDialog(() {
+                                    dateShift = dateShift.copyWith(
+                                      timeInHour: picked.hour,
+                                      timeInMinute: picked.minute,
+                                    );
+                                    scheduleOnly = true;
+                                  });
+                                },
+                        ),
+                        ListTile(
+                          contentPadding: EdgeInsets.zero,
+                          title: const Text('Scheduled time out'),
+                          trailing: Text(dateShift.timeOutLabel),
+                          onTap: saving
+                              ? null
+                              : () async {
+                                  final picked = await showTimePicker(
+                                    context: dialogContext,
+                                    initialTime: TimeOfDay(
+                                      hour: dateShift.timeOutHour,
+                                      minute: dateShift.timeOutMinute,
+                                    ),
+                                  );
+                                  if (picked == null ||
+                                      !dialogContext.mounted) {
+                                    return;
+                                  }
+                                  setStateDialog(() {
+                                    dateShift = dateShift.copyWith(
+                                      timeOutHour: picked.hour,
+                                      timeOutMinute: picked.minute,
+                                    );
+                                    scheduleOnly = true;
+                                  });
+                                },
+                        ),
+                        const Text(
+                          'A time out before time in ends on the following day.',
+                        ),
+                      ],
+                      if (!restoreOnly)
+                        CheckboxListTile(
+                          contentPadding: EdgeInsets.zero,
+                          title: const Text('Save schedule only'),
+                          subtitle: const Text(
+                            'Keep actual attendance times unchanged.',
+                          ),
+                          value: scheduleOnly,
+                          onChanged: saving
+                              ? null
+                              : (value) => setStateDialog(
+                                  () => scheduleOnly = value ?? false,
+                                ),
+                        ),
+                    ],
+                    if (!restoreOnly &&
+                        !scheduleOnly &&
+                        !markAsDayOff &&
+                        !markAsEmergency &&
+                        !markAsUnpaidLeave &&
+                        !markAsPioneeringLeave) ...[
                       ListTile(
                         dense: true,
                         contentPadding: EdgeInsets.zero,
@@ -669,6 +1016,20 @@ class _SuperAdminTimeCardDetailsScreenState
                             );
                             return;
                           }
+                          if (customSchedule &&
+                              !markAsDayOff &&
+                              !markAsEmergency &&
+                              !markAsUnpaidLeave &&
+                              !markAsPioneeringLeave &&
+                              dateShift.timeInHour == dateShift.timeOutHour &&
+                              dateShift.timeInMinute ==
+                                  dateShift.timeOutMinute) {
+                            SnackBarHelper.showError(
+                              context,
+                              'Scheduled time in and time out must be different.',
+                            );
+                            return;
+                          }
                           setStateDialog(() => saving = true);
                           try {
                             final authUser = context.read<AuthProvider>().user;
@@ -679,20 +1040,45 @@ class _SuperAdminTimeCardDetailsScreenState
                               throw StateError('Sign in to save changes.');
                             }
 
-                            await _dayOverrideRepo.setDayOff(
-                              actor: authUser,
-                              company: company,
-                              employeeId: selectedMember.userId,
-                              workDate: row.workDate,
-                              dayOff: markAsDayOff,
-                              emergencyLeave: markAsEmergency,
-                              note: emergencyNote,
-                              regularWorkDay: regularWorkDay,
-                            );
+                            final writes = <Future<Object?>>[
+                              _dayOverrideRepo.setDayOverride(
+                                actor: authUser,
+                                company: company,
+                                employeeId: selectedMember.userId,
+                                workDate: row.workDate,
+                                dayOff: markAsDayOff,
+                                emergencyLeave: markAsEmergency,
+                                unpaidLeave: markAsUnpaidLeave,
+                                pioneeringLeave: markAsPioneeringLeave,
+                                note: emergencyNote,
+                                regularWorkDay: regularWorkDay,
+                                shift:
+                                    customSchedule &&
+                                        !markAsDayOff &&
+                                        !markAsEmergency &&
+                                        !markAsUnpaidLeave &&
+                                        !markAsPioneeringLeave
+                                    ? dateShift
+                                    : null,
+                              ),
+                            ];
 
-                            if (!restoreOnly &&
-                                !markAsDayOff &&
-                                !markAsEmergency) {
+                            Future<int>? removal;
+                            if (markAsDayOff ||
+                                markAsEmergency ||
+                                markAsUnpaidLeave ||
+                                markAsPioneeringLeave) {
+                              removal = _timeEntriesRepo.removeEntriesForDates(
+                                userId: selectedMember.userId,
+                                companyId: company.id,
+                                companyDocumentId: company.firestoreId,
+                                start: workDate,
+                                end: workDate,
+                              );
+                              writes.add(removal);
+                            }
+
+                            Future<void> saveTimes() async {
                               final newTimeIn = DateTime(
                                 workDate.year,
                                 workDate.month,
@@ -720,24 +1106,25 @@ class _SuperAdminTimeCardDetailsScreenState
                                   timeIn: newTimeIn,
                                   timeOut: newTimeOut,
                                 );
-                                await _changeRequestRepo
-                                    .recordApprovedDirectEdit(
-                                      actor: authUser,
-                                      company: company,
-                                      employeeId: selectedMember.userId,
-                                      employeeName: selectedMember.username,
-                                      employeeEmail: selectedMember.email,
-                                      workDate: row.workDate,
-                                      proposedTimeIn: newTimeIn,
-                                      proposedTimeOut: newTimeOut,
-                                      currentTimeIn: baselineTimeIn,
-                                      currentTimeOut: baselineTimeOut,
-                                      existingEntryId: existing?.id,
-                                    );
-                                await companies.unlockEmployeeClockRequests(
-                                  companyId: company.id,
-                                  userId: selectedMember.userId,
-                                );
+                                await Future.wait([
+                                  _changeRequestRepo.recordApprovedDirectEdit(
+                                    actor: authUser,
+                                    company: company,
+                                    employeeId: selectedMember.userId,
+                                    employeeName: selectedMember.username,
+                                    employeeEmail: selectedMember.email,
+                                    workDate: row.workDate,
+                                    proposedTimeIn: newTimeIn,
+                                    proposedTimeOut: newTimeOut,
+                                    currentTimeIn: baselineTimeIn,
+                                    currentTimeOut: baselineTimeOut,
+                                    existingEntryId: existing?.id,
+                                  ),
+                                  companies.unlockEmployeeClockRequests(
+                                    companyId: company.id,
+                                    userId: selectedMember.userId,
+                                  ),
+                                ]);
                               } else {
                                 await _changeRequestRepo.submit(
                                   requester: authUser,
@@ -755,14 +1142,27 @@ class _SuperAdminTimeCardDetailsScreenState
                               }
                             }
 
+                            if (!restoreOnly &&
+                                !scheduleOnly &&
+                                !markAsDayOff &&
+                                !markAsEmergency &&
+                                !markAsUnpaidLeave &&
+                                !markAsPioneeringLeave) {
+                              writes.add(saveTimes());
+                            }
+                            await Future.wait(writes);
+                            final removedNote =
+                                removal != null && await removal > 0
+                                ? ' Time in and time out removed.'
+                                : '';
+
                             if (!mounted || !dialogContext.mounted) return;
                             Navigator.of(dialogContext).pop();
                             _loadedCompanyId = null;
-                            await _loadCompanyData(
+                            _loadCompanyData(
                               company.id,
                               companyDocumentId: company.firestoreId,
                             );
-                            if (!mounted) return;
                             if (restoreOnly) {
                               SnackBarHelper.showSuccess(
                                 context,
@@ -771,12 +1171,30 @@ class _SuperAdminTimeCardDetailsScreenState
                             } else if (markAsEmergency) {
                               SnackBarHelper.showSuccess(
                                 context,
-                                'Emergency leave saved for ${row.workDate}. No salary deduction.',
+                                'Emergency leave saved for ${row.workDate}. '
+                                'No salary will be paid.$removedNote',
+                              );
+                            } else if (markAsUnpaidLeave) {
+                              SnackBarHelper.showSuccess(
+                                context,
+                                'Unpaid leave saved for ${row.workDate}. '
+                                'No salary will be paid.$removedNote',
+                              );
+                            } else if (markAsPioneeringLeave) {
+                              SnackBarHelper.showSuccess(
+                                context,
+                                'Pioneering Leave saved for ${row.workDate}. '
+                                'Full daily rate will be paid.$removedNote',
                               );
                             } else if (markAsDayOff) {
                               SnackBarHelper.showSuccess(
                                 context,
-                                'Day off saved for ${row.workDate}.',
+                                'Day off saved for ${row.workDate}.$removedNote',
+                              );
+                            } else if (asSuperAdmin && scheduleOnly) {
+                              SnackBarHelper.showSuccess(
+                                context,
+                                'Schedule updated for ${row.workDate} only.',
                               );
                             } else if (asSuperAdmin) {
                               SnackBarHelper.showSuccess(
@@ -834,6 +1252,8 @@ class _SuperAdminTimeCardDetailsScreenState
         : _staffMembers(companies);
     final sources = _sourcesForFilter(staff);
     final now = DateTime.now();
+    final viewBounds = periodBounds(_periodFilter, _viewDate);
+    final periodLoaded = _periods.covers(viewBounds.start, viewBounds.end);
     final tableRows = _filteredRows(
       buildStaffTimeCardTableRows(
         staff: sources,
@@ -925,7 +1345,7 @@ class _SuperAdminTimeCardDetailsScreenState
                     companyDocumentId: company.firestoreId,
                   );
                 },
-                onViewPressed: tableRows.isEmpty
+                onViewPressed: tableRows.isEmpty || !periodLoaded
                     ? null
                     : () => _openPngPreview(
                         company: company,
@@ -936,12 +1356,26 @@ class _SuperAdminTimeCardDetailsScreenState
                         now: now,
                         globalSchedule: schedule,
                       ),
+                onViewAllPressed: !periodLoaded || staff.isEmpty
+                    ? null
+                    : () => _openAllEmployeeSalaries(
+                        company: company,
+                        staff: staff,
+                        now: now,
+                        globalSchedule: schedule,
+                      ),
                 staffCount: sources.length,
                 rowCount: tableRows.length,
                 present: tableRows.where((r) => r.status == 'Present').length,
                 late: tableRows.where((r) => r.status == 'Late').length,
                 absent: tableRows.where((r) => r.status == 'Absent').length,
-                onLeave: tableRows.where((r) => r.status == 'On Leave').length,
+                onLeave: tableRows
+                    .where(
+                      (r) =>
+                          r.status == 'On Leave' ||
+                          r.status == 'Pioneering Leave',
+                    )
+                    .length,
               ),
               const SizedBox(height: 6),
               Expanded(
@@ -956,6 +1390,20 @@ class _SuperAdminTimeCardDetailsScreenState
                     ? const _MessageCard(
                         icon: Icons.groups_outlined,
                         message: 'No employees or admins are assigned to this company.',
+                      )
+                    : !periodLoaded
+                    ? Align(
+                        alignment: Alignment.topCenter,
+                        child: LoadOlderPrompt(
+                          message:
+                              'Only the current cut-off is downloaded '
+                              'automatically. Load '
+                              '${periodSubtitle(_periodFilter, _viewDate)} '
+                              'to see its time cards.',
+                          buttonLabel: 'Load this period',
+                          loading: _loadingPeriod,
+                          onLoad: () => _loadPeriod(company, viewBounds),
+                        ),
                       )
                     : tableRows.isEmpty
                     ? const _MessageCard(
@@ -1003,6 +1451,7 @@ class _FilterBar extends StatelessWidget {
     required this.onSearchChanged,
     required this.onRefresh,
     required this.onViewPressed,
+    required this.onViewAllPressed,
     required this.staffCount,
     required this.rowCount,
     required this.present,
@@ -1028,6 +1477,7 @@ class _FilterBar extends StatelessWidget {
   final ValueChanged<String> onSearchChanged;
   final Future<void> Function() onRefresh;
   final VoidCallback? onViewPressed;
+  final VoidCallback? onViewAllPressed;
   final int staffCount;
   final int rowCount;
   final int present;
@@ -1126,9 +1576,18 @@ class _FilterBar extends StatelessWidget {
             DropdownMenuItem(value: 'All', child: Text('All status')),
             DropdownMenuItem(value: 'Present', child: Text('Present')),
             DropdownMenuItem(value: 'Late', child: Text('Late')),
+            DropdownMenuItem(value: 'Early Out', child: Text('Early Out')),
+            DropdownMenuItem(
+              value: 'Late & Early Out',
+              child: Text('Late & Early Out'),
+            ),
             DropdownMenuItem(value: 'Absent', child: Text('Absent')),
             DropdownMenuItem(value: 'On Leave', child: Text('On Leave')),
             DropdownMenuItem(value: 'Emergency', child: Text('Emergency')),
+            DropdownMenuItem(
+              value: 'Pioneering Leave',
+              child: Text('Pioneering Leave'),
+            ),
             DropdownMenuItem(value: 'Off', child: Text('Off')),
           ],
           onChanged: (value) {
@@ -1147,6 +1606,20 @@ class _FilterBar extends StatelessWidget {
         padding: EdgeInsets.symmetric(horizontal: isDesktop ? 10 : 12),
         backgroundColor: AppColors.primaryDark,
         foregroundColor: AppColors.onPrimary,
+        textStyle: Theme.of(context).textTheme.labelMedium
+            ?.copyWith(fontSize: isDesktop ? 13 : null),
+      ),
+    );
+
+    final viewAllButton = OutlinedButton.icon(
+      onPressed: onViewAllPressed,
+      icon: Icon(Icons.groups_2_outlined, size: isDesktop ? 14 : 16),
+      label: const Text('View all'),
+      style: OutlinedButton.styleFrom(
+        minimumSize: Size(0, filterHeight),
+        padding: EdgeInsets.symmetric(horizontal: isDesktop ? 10 : 12),
+        foregroundColor: AppColors.primaryDark,
+        side: BorderSide(color: AppColors.primaryDark.withValues(alpha: 0.55)),
         textStyle: Theme.of(context).textTheme.labelMedium
             ?.copyWith(fontSize: isDesktop ? 13 : null),
       ),
@@ -1210,6 +1683,8 @@ class _FilterBar extends StatelessWidget {
                 SizedBox(width: 128, child: periodDropdown()),
                 const Spacer(),
                 viewButton,
+                SizedBox(width: gap),
+                viewAllButton,
                 refreshButton,
               ],
             ),
@@ -1280,6 +1755,8 @@ class _FilterBar extends StatelessWidget {
               Expanded(child: searchField),
               SizedBox(width: gap),
               viewButton,
+              SizedBox(width: gap),
+              viewAllButton,
               refreshButton,
             ],
           ),

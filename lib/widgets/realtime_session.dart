@@ -19,9 +19,6 @@ class RealtimeSession extends StatefulWidget {
 
 class _RealtimeSessionState extends State<RealtimeSession> with RealtimePage {
   @override
-  Duration? get desktopRefreshInterval => const Duration(seconds: 5);
-
-  @override
   List<String> get realtimePaths => [
     'users/${context.read<AuthProvider>().user!.id}',
     'companies',

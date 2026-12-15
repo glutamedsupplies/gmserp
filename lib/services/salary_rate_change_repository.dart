@@ -1,5 +1,6 @@
 import '../models/salary_rate_change.dart';
 import 'rtdb/rtdb_paths.dart';
+import 'rtdb/rtdb_queries.dart';
 import 'rtdb/rtdb_service.dart';
 
 class SalaryRateChangeRepository {
@@ -44,8 +45,13 @@ class SalaryRateChangeRepository {
     return change;
   }
 
-  Future<List<SalaryRateChange>> listAll() async {
-    final children = await _rtdb.getChildren(RtdbPaths.salaryRateChanges);
+  /// Changes created from [since] onward.
+  Future<List<SalaryRateChange>> listSince(DateTime since) async {
+    final children = await queryCreatedSince(
+      _rtdb,
+      RtdbPaths.salaryRateChanges,
+      since,
+    );
     final items = children.entries
         .map(
           (entry) =>
@@ -59,8 +65,11 @@ class SalaryRateChangeRepository {
     return items;
   }
 
-  Future<List<SalaryRateChange>> listForRecipient(String userId) async {
-    final items = await listAll();
+  Future<List<SalaryRateChange>> listForRecipient(
+    String userId, {
+    required DateTime since,
+  }) async {
+    final items = await listSince(since);
     return items
         .where((item) => item.recipientIds.contains(userId))
         .toList();

@@ -5,10 +5,13 @@ import 'package:provider/provider.dart';
 
 import '../../core/constants/app_routes.dart';
 import '../../core/theme/app_colors.dart';
+import '../../core/utils/realtime_refresh.dart';
 import '../../core/utils/snackbar_helper.dart';
 import '../../models/announcement.dart';
 import '../../models/company_model.dart';
+import '../../models/loaded_periods.dart';
 import '../../models/staff_assignment.dart';
+import '../../models/time_entry.dart';
 import '../../models/user_role.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/company_provider.dart';
@@ -18,6 +21,7 @@ import '../../widgets/compact_page.dart';
 import '../../widgets/custom_text_field.dart';
 import '../../widgets/dashboard_scaffold.dart';
 import '../../widgets/lazy_list_pager.dart';
+import '../../widgets/load_older_prompt.dart';
 import '../../widgets/primary_button.dart';
 
 class SuperAdminAnnouncementsScreen extends StatefulWidget {
@@ -63,6 +67,31 @@ class _SuperAdminAnnouncementsScreenState
   bool _sending = false;
   String? _historyError;
 
+  /// Oldest sent announcement downloaded.
+  DateTime _since = cutoffBounds(DateTime.now()).start;
+  bool _loadingOlder = false;
+
+  Future<void> _loadOlder() async {
+    if (_loadingOlder) return;
+    setState(() {
+      _loadingOlder = true;
+      _since = previousCutoffStart(_since);
+    });
+    try {
+      await runRealtimeRefresh(_loadHistory);
+    } finally {
+      if (mounted) setState(() => _loadingOlder = false);
+    }
+  }
+
+  Widget _olderFooter() => LoadOlderFooter(
+    message: 'Showing announcements sent from ${formatWorkDate(_since)} onward.',
+    buttonLabel:
+        'Load older (from ${formatWorkDate(previousCutoffStart(_since))})',
+    loading: _loadingOlder,
+    onLoadOlder: _loadOlder,
+  );
+
   @override
   void initState() {
     super.initState();
@@ -97,7 +126,7 @@ class _SuperAdminAnnouncementsScreenState
       if (!isRealtimeRefresh) _pager.reset();
     });
     try {
-      final items = await _repo.listAll();
+      final items = await _repo.listSince(_since);
       if (!mounted) return;
       setState(() {
         _sent = items;
@@ -482,12 +511,13 @@ class _SuperAdminAnnouncementsScreenState
               )
             else if (_historyError != null)
               _HintCard(icon: Icons.error_outline, message: _historyError!)
-            else if (_sent.isEmpty)
+            else if (_sent.isEmpty) ...[
               const _HintCard(
                 icon: Icons.campaign_outlined,
-                message: 'No announcements sent yet.',
-              )
-            else ...[
+                message: 'No announcements sent in this period.',
+              ),
+              _olderFooter(),
+            ] else ...[
               for (final item in visibleHistory) _HistoryCard(item: item),
               LazyListFooter(
                 hasMore: hasMoreHistory,
@@ -495,6 +525,7 @@ class _SuperAdminAnnouncementsScreenState
                 loadingMore: _pager.loadingMore,
                 onLoadMore: () => _pager.loadMore(_sent.length),
               ),
+              if (!hasMoreHistory) _olderFooter(),
             ],
           ],
         ],

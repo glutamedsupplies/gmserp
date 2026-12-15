@@ -5,6 +5,7 @@ import '../models/time_card_change_request.dart';
 import '../models/time_entry.dart';
 import '../models/user_model.dart';
 import 'rtdb/rtdb_paths.dart';
+import 'rtdb/rtdb_queries.dart';
 import 'rtdb/rtdb_service.dart';
 import 'time_entry_repository.dart';
 
@@ -12,8 +13,8 @@ class TimeCardChangeRequestRepository {
   TimeCardChangeRequestRepository({
     RtdbService? rtdb,
     TimeEntryRepository? timeEntries,
-  })  : _rtdb = rtdb ?? RtdbService(),
-        _timeEntries = timeEntries ?? TimeEntryRepository();
+  }) : _rtdb = rtdb ?? RtdbService(),
+       _timeEntries = timeEntries ?? TimeEntryRepository();
 
   final RtdbService _rtdb;
   final TimeEntryRepository _timeEntries;
@@ -23,60 +24,55 @@ class TimeCardChangeRequestRepository {
   String _requestPath(String requestId) =>
       '${RtdbPaths.timeCardChangeRequests}/$requestId';
 
-  Future<List<TimeCardChangeRequest>> _loadAll() async {
-    final children = await _rtdb.getChildren(RtdbPaths.timeCardChangeRequests);
-    return _sortedEntries(children.entries);
-  }
-
-  Future<List<TimeCardChangeRequest>> listAll({bool hydrate = true}) async {
-    final items = await _loadAll();
+  /// Requests created from [since] onward plus every pending one.
+  Future<List<TimeCardChangeRequest>> listSince(
+    DateTime since, {
+    bool hydrate = true,
+  }) async {
+    final results = await Future.wait([
+      queryCreatedSince(_rtdb, RtdbPaths.timeCardChangeRequests, since),
+      queryPending(_rtdb, RtdbPaths.timeCardChangeRequests),
+    ]);
+    final items = _sortedEntries(
+      {for (final result in results) ...result}.entries,
+    );
     if (!hydrate || preferRtdbPolling) return items;
     return _hydrateCurrents(items);
   }
 
-  Future<List<TimeCardChangeRequest>> listByRequester(String requesterId) async {
-    final items = (await _loadAll())
-        .where((request) => request.requesterId == requesterId)
-        .toList();
+  Future<List<TimeCardChangeRequest>> _loadWhere(
+    String field,
+    String id, {
+    int? limit,
+  }) async {
+    final children = await queryUserChildren(
+      _rtdb,
+      RtdbPaths.timeCardChangeRequests,
+      userId: id,
+      userField: field,
+      limitToLast: limit,
+    );
+    return _sortedEntries(children.entries);
+  }
+
+  /// Requests filed by [requesterId], or only the newest [limit].
+  Future<List<TimeCardChangeRequest>> listByRequester(
+    String requesterId, {
+    int? limit,
+  }) async {
+    final items = await _loadWhere('requesterId', requesterId, limit: limit);
     if (preferRtdbPolling) return items;
     return _hydrateCurrents(items);
   }
 
-  Future<List<TimeCardChangeRequest>> listByEmployeeId(String employeeId) async {
-    final items = (await _loadAll())
-        .where((request) => request.employeeId == employeeId)
-        .toList();
+  /// Requests about [employeeId]'s time card, or only the newest [limit].
+  Future<List<TimeCardChangeRequest>> listByEmployeeId(
+    String employeeId, {
+    int? limit,
+  }) async {
+    final items = await _loadWhere('employeeId', employeeId, limit: limit);
     if (preferRtdbPolling) return items;
     return _hydrateCurrents(items);
-  }
-
-  Stream<int> watchPendingCount() async* {
-    if (preferRtdbPolling) {
-      yield await _countPending();
-      yield* Stream.periodic(
-        const Duration(seconds: 8),
-        (_) => _countPending(),
-      ).asyncMap((future) => future);
-      return;
-    }
-    yield* _rtdb.onValue(RtdbPaths.timeCardChangeRequests).map((event) {
-      final children = RtdbService.snapshotChildren(event.snapshot);
-      return _countPendingFrom(children);
-    });
-  }
-
-  Future<int> _countPending() async {
-    final children = await _rtdb.getChildren(RtdbPaths.timeCardChangeRequests);
-    return _countPendingFrom(children);
-  }
-
-  int _countPendingFrom(Map<String, Map<String, dynamic>> children) {
-    var count = 0;
-    for (final data in children.values) {
-      final status = data['status']?.toString().toLowerCase() ?? '';
-      if (status == 'pending') count += 1;
-    }
-    return count;
   }
 
   Future<TimeCardChangeRequest?> findPendingForWorkDate({
@@ -86,8 +82,8 @@ class TimeCardChangeRequestRepository {
     required String workDate,
   }) async {
     final docId = companyDocumentId?.trim() ?? '';
-    for (final request in await _loadAll()) {
-      if (request.employeeId != employeeId || !request.isPending) continue;
+    for (final request in await _loadWhere('employeeId', employeeId)) {
+      if (!request.isPending) continue;
       if (request.workDate != workDate) continue;
       if (request.companyId == companyId ||
           (docId.isNotEmpty && request.companyDocumentId == docId) ||
@@ -325,8 +321,9 @@ class TimeCardChangeRequestRepository {
         ? (currentTimeIn == null ? 'No prior record' : 'Open')
         : formatClockTime(currentTimeOut);
 
-    final actorName =
-        actor.username.trim().isNotEmpty ? actor.username.trim() : actor.email;
+    final actorName = actor.username.trim().isNotEmpty
+        ? actor.username.trim()
+        : actor.email;
     final id = _rtdb.newKey(RtdbPaths.timeCardChangeRequests);
     final data = <String, dynamic>{
       'type': 'timeEdit',
@@ -343,12 +340,15 @@ class TimeCardChangeRequestRepository {
       'companyName': company.name,
       'workDate': workDate,
       'proposedTimeIn': writeFirebaseDate(proposedTimeIn),
-      'proposedTimeOut':
-          proposedTimeOut == null ? null : writeFirebaseDate(proposedTimeOut),
-      'currentTimeIn':
-          currentTimeIn == null ? null : writeFirebaseDate(currentTimeIn),
-      'currentTimeOut':
-          currentTimeOut == null ? null : writeFirebaseDate(currentTimeOut),
+      'proposedTimeOut': proposedTimeOut == null
+          ? null
+          : writeFirebaseDate(proposedTimeOut),
+      'currentTimeIn': currentTimeIn == null
+          ? null
+          : writeFirebaseDate(currentTimeIn),
+      'currentTimeOut': currentTimeOut == null
+          ? null
+          : writeFirebaseDate(currentTimeOut),
       'currentTimeInLabel': currentInLabel,
       'currentTimeOutLabel': currentOutLabel,
       'existingEntryId': existingEntryId,

@@ -121,7 +121,8 @@ class _DashboardScaffoldState extends State<DashboardScaffold> {
     }
     if (route == AppRoutes.adminDashboard ||
         route == AppRoutes.superAdminTimeCardDetails ||
-        route == AppRoutes.superAdminTimeCardSettings) {
+        route == AppRoutes.superAdminTimeCardSettings ||
+        route == AppRoutes.timeInQr) {
       return role == UserRole.admin || role == UserRole.superAdmin;
     }
     if (route == AppRoutes.timeCardCalendar) {

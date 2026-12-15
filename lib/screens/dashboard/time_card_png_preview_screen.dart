@@ -40,6 +40,7 @@ abstract final class PngReportColors {
 
 /// Portrait export canvas width in logical pixels (readable A4-like page).
 const double _kPortraitWidth = 900;
+const double _kSalarySummaryWidth = 1450;
 
 class TimeCardPngPreviewScreen extends StatefulWidget {
   const TimeCardPngPreviewScreen({
@@ -56,6 +57,7 @@ class TimeCardPngPreviewScreen extends StatefulWidget {
     this.salaryBreakdowns = const [],
     this.leaveDaysYtdByUserId = const {},
     this.highlightEmployeeId,
+    this.showSalarySummary = false,
   }) : periodDate = periodDate ?? generatedAt;
 
   final String employeeName;
@@ -70,6 +72,7 @@ class TimeCardPngPreviewScreen extends StatefulWidget {
   final List<EmployeeSalaryBreakdown> salaryBreakdowns;
   final Map<String, int> leaveDaysYtdByUserId;
   final String? highlightEmployeeId;
+  final bool showSalarySummary;
 
   @override
   State<TimeCardPngPreviewScreen> createState() =>
@@ -191,8 +194,11 @@ class _TimeCardPngPreviewScreenState extends State<TimeCardPngPreviewScreen> {
 
     setState(() => _saving = true);
     try {
-      final fileName =
-          'time_card_${formatWorkDate(widget.generatedAt)}_${widget.filter.name}.png';
+      final fileName = timeCardPngFileName(
+        employeeName: widget.employeeName,
+        filter: widget.filter,
+        periodDate: widget.periodDate,
+      );
       final path = await savePngBytes(bytes, fileName);
       if (!mounted) return;
       SnackBarHelper.showSuccess(
@@ -218,6 +224,15 @@ class _TimeCardPngPreviewScreenState extends State<TimeCardPngPreviewScreen> {
   }
 
   Widget _buildPortraitReport() {
+    if (widget.showSalarySummary) {
+      return _SalarySummaryReportCard(
+        companyName: widget.companyName,
+        filter: widget.filter,
+        periodDate: widget.periodDate,
+        breakdowns: widget.salaryBreakdowns,
+      );
+    }
+
     return _PortraitReportCard(
       employeeName: widget.employeeName,
       employeeEmail: widget.employeeEmail,
@@ -249,15 +264,17 @@ class _TimeCardPngPreviewScreenState extends State<TimeCardPngPreviewScreen> {
         ),
       ),
       child: Scaffold(
-        backgroundColor: const Color(0xFFF4F5F0),
+        backgroundColor: Colors.white,
         appBar: AppBar(
           backgroundColor: PngReportColors.page,
           surfaceTintColor: Colors.transparent,
           foregroundColor: PngReportColors.textPrimary,
           elevation: 0,
-          title: const Text(
-            'Time card preview',
-            style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700),
+          title: Text(
+            widget.showSalarySummary
+                ? 'Salary summary preview'
+                : 'Time card preview',
+            style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w700),
           ),
           actions: [
             TextButton.icon(
@@ -281,7 +298,9 @@ class _TimeCardPngPreviewScreenState extends State<TimeCardPngPreviewScreen> {
                 child: RepaintBoundary(
                   key: _captureKey,
                   child: SizedBox(
-                    width: _kPortraitWidth,
+                    width: widget.showSalarySummary
+                        ? _kSalarySummaryWidth
+                        : _kPortraitWidth,
                     child: _buildPortraitReport(),
                   ),
                 ),
@@ -375,7 +394,7 @@ class _TimeCardPngPreviewScreenState extends State<TimeCardPngPreviewScreen> {
                                   controller: _photoController,
                                   imageProvider: MemoryImage(_pngBytes!),
                                   backgroundDecoration: const BoxDecoration(
-                                    color: Colors.transparent,
+                                    color: Colors.white,
                                   ),
                                   initialScale:
                                       PhotoViewComputedScale.contained * 0.94,
@@ -446,6 +465,270 @@ class _TimeCardPngPreviewScreenState extends State<TimeCardPngPreviewScreen> {
               ],
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+class _SalarySummaryReportCard extends StatelessWidget {
+  const _SalarySummaryReportCard({
+    required this.companyName,
+    required this.filter,
+    required this.periodDate,
+    required this.breakdowns,
+  });
+
+  final String companyName;
+  final TimeCardPeriodFilter filter;
+  final DateTime periodDate;
+  final List<EmployeeSalaryBreakdown> breakdowns;
+
+  String get _title {
+    final bounds = periodBounds(filter, periodDate);
+    final monthAndYear = monthYearLabel(periodDate).split(' ');
+    final month = monthAndYear.first.toUpperCase();
+    final year = monthAndYear.last;
+    if (filter == TimeCardPeriodFilter.daily) {
+      return 'SALARY AS OF $month ${bounds.start.day}, $year';
+    }
+    return 'SALARY AS OF $month ${bounds.start.day}-${bounds.end.day}, $year';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final totalPresent = breakdowns.fold(
+      0,
+      (sum, item) => sum + item.presentDays + item.lateDays,
+    );
+    final totalAbsent = breakdowns.fold(
+      0,
+      (sum, item) => sum + item.absentDays,
+    );
+    final totalLeave = breakdowns.fold(
+      0,
+      (sum, item) => sum + item.excuseDays + item.pioneeringDays,
+    );
+    final totalLateMinutes = breakdowns.fold(
+      0,
+      (sum, item) => sum + item.totalLateMinutes,
+    );
+    final totalLateDeduction = breakdowns.fold(
+      0.0,
+      (sum, item) => sum + item.lateDeduction,
+    );
+    final totalEarlyOutMinutes = breakdowns.fold(
+      0,
+      (sum, item) => sum + item.totalEarlyOutMinutes,
+    );
+    final totalEarlyOutDeduction = breakdowns.fold(
+      0.0,
+      (sum, item) => sum + item.earlyOutDeduction,
+    );
+    final totalSalary = totalNetSalary(breakdowns);
+
+    return Container(
+      width: _kSalarySummaryWidth,
+      color: Colors.white,
+      padding: const EdgeInsets.all(24),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Container(
+            padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 12),
+            decoration: const BoxDecoration(
+              color: Color(0xFFB7D9A9),
+              border: Border.fromBorderSide(
+                BorderSide(color: Colors.black, width: 1),
+              ),
+            ),
+            child: Text(
+              _title,
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                color: Colors.black,
+                fontSize: 28,
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(2, 8, 2, 12),
+            child: Text(
+              companyName,
+              style: const TextStyle(
+                fontSize: 15,
+                color: PngReportColors.textSecondary,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+          Table(
+            columnWidths: const {
+              0: FlexColumnWidth(2.1),
+              1: FlexColumnWidth(1.35),
+              2: FlexColumnWidth(1.15),
+              3: FlexColumnWidth(1.1),
+              4: FlexColumnWidth(1.1),
+              5: FlexColumnWidth(1.0),
+              6: FlexColumnWidth(1.2),
+              7: FlexColumnWidth(1.0),
+              8: FlexColumnWidth(1.2),
+              9: FlexColumnWidth(1.35),
+              10: FlexColumnWidth(1.45),
+            },
+            defaultVerticalAlignment: TableCellVerticalAlignment.middle,
+            border: TableBorder.all(color: Colors.black, width: 0.8),
+            children: [
+              TableRow(
+                children: [
+                  _SummaryHeaderCell('NAME', color: Color(0xFFB7D9A9)),
+                  _SummaryHeaderCell('SIGNATURE', color: Color(0xFFB7D9A9)),
+                  _SummaryHeaderCell(
+                    'PRESENT\n(DAYS)',
+                    color: Color(0xFFB7D9A9),
+                  ),
+                  _SummaryHeaderCell(
+                    'ABSENT\n(DAYS)',
+                    color: Color(0xFFE6A5A5),
+                  ),
+                  _SummaryHeaderCell('LEAVE\n(DAYS)', color: Color(0xFFA9C9F5)),
+                  _SummaryHeaderCell('LATE\nMIN.', color: Color(0xFFFFCF99)),
+                  _SummaryHeaderCell('LATE\nPHP', color: Color(0xFFFFCF99)),
+                  _SummaryHeaderCell(
+                    'EARLY OUT\nMIN.',
+                    color: Color(0xFFFFCF99),
+                  ),
+                  _SummaryHeaderCell(
+                    'EARLY OUT\nPHP',
+                    color: Color(0xFFFFCF99),
+                  ),
+                  _SummaryHeaderCell('RATE', color: Color(0xFFB7D9A9)),
+                  _SummaryHeaderCell('SALARY', color: Color(0xFFB7D9A9)),
+                ],
+              ),
+              for (final (index, item) in breakdowns.indexed)
+                TableRow(
+                  decoration: BoxDecoration(
+                    color: index.isEven
+                        ? Colors.white
+                        : const Color(0xFFF8F8F8),
+                  ),
+                  children: [
+                    _SummaryValueCell(item.employeeName, alignLeft: true),
+                    const _SummaryValueCell(''),
+                    _SummaryValueCell('${item.presentDays + item.lateDays}'),
+                    _SummaryValueCell('${item.absentDays}'),
+                    _SummaryValueCell(
+                      '${item.excuseDays + item.pioneeringDays}',
+                    ),
+                    _SummaryValueCell('${item.totalLateMinutes}'),
+                    _SummaryValueCell(
+                      EmployeeSalaryBreakdown.formatMoney(item.lateDeduction),
+                    ),
+                    _SummaryValueCell('${item.totalEarlyOutMinutes}'),
+                    _SummaryValueCell(
+                      EmployeeSalaryBreakdown.formatMoney(
+                        item.earlyOutDeduction,
+                      ),
+                    ),
+                    _SummaryValueCell(
+                      item.appliedDailyRates.isEmpty
+                          ? EmployeeSalaryBreakdown.formatMoney(item.dailyRate)
+                          : item.appliedDailyRates
+                                .toSet()
+                                .map(EmployeeSalaryBreakdown.formatMoney)
+                                .join(' / '),
+                    ),
+                    _SummaryValueCell(
+                      EmployeeSalaryBreakdown.formatMoney(item.netPay),
+                    ),
+                  ],
+                ),
+              TableRow(
+                decoration: const BoxDecoration(color: Color(0xFFF2F2F2)),
+                children: [
+                  const _SummaryValueCell('TOTAL', alignLeft: true, bold: true),
+                  const _SummaryValueCell(''),
+                  _SummaryValueCell('$totalPresent', bold: true),
+                  _SummaryValueCell('$totalAbsent', bold: true),
+                  _SummaryValueCell('$totalLeave', bold: true),
+                  _SummaryValueCell('$totalLateMinutes', bold: true),
+                  _SummaryValueCell(
+                    EmployeeSalaryBreakdown.formatMoney(totalLateDeduction),
+                    bold: true,
+                  ),
+                  _SummaryValueCell('$totalEarlyOutMinutes', bold: true),
+                  _SummaryValueCell(
+                    EmployeeSalaryBreakdown.formatMoney(totalEarlyOutDeduction),
+                    bold: true,
+                  ),
+                  const _SummaryValueCell(''),
+                  _SummaryValueCell(
+                    EmployeeSalaryBreakdown.formatMoney(totalSalary),
+                    bold: true,
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _SummaryHeaderCell extends StatelessWidget {
+  const _SummaryHeaderCell(this.label, {required this.color});
+
+  final String label;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      color: color,
+      constraints: const BoxConstraints(minHeight: 58),
+      alignment: Alignment.center,
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
+      child: Text(
+        label,
+        textAlign: TextAlign.center,
+        style: const TextStyle(
+          color: Colors.black,
+          fontSize: 14,
+          fontWeight: FontWeight.w700,
+        ),
+      ),
+    );
+  }
+}
+
+class _SummaryValueCell extends StatelessWidget {
+  const _SummaryValueCell(
+    this.value, {
+    this.alignLeft = false,
+    this.bold = false,
+  });
+
+  final String value;
+  final bool alignLeft;
+  final bool bold;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      constraints: const BoxConstraints(minHeight: 44),
+      alignment: alignLeft ? Alignment.centerLeft : Alignment.center,
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 6),
+      child: Text(
+        value,
+        textAlign: alignLeft ? TextAlign.left : TextAlign.center,
+        style: TextStyle(
+          color: Colors.black,
+          fontSize: 14,
+          fontWeight: bold ? FontWeight.w800 : FontWeight.w500,
         ),
       ),
     );
@@ -946,6 +1229,18 @@ class _SalaryBreakdownCard extends StatelessWidget {
         '$leaveDaysYtd',
         valueColor: _SalaryValueColor.neutral,
       ),
+      if (breakdown.emergencyDays > 0)
+        _SalaryLine(
+          'Emergency leave (unpaid)',
+          '${breakdown.emergencyDays}',
+          valueColor: _SalaryValueColor.orange,
+        ),
+      if (breakdown.pioneeringDays > 0)
+        _SalaryLine(
+          'Pioneering leave (paid)',
+          '${breakdown.pioneeringDays}',
+          valueColor: _SalaryValueColor.orange,
+        ),
       _SalaryLine(
         'Basic Pay',
         EmployeeSalaryBreakdown.formatMoney(breakdown.basicPay),
@@ -1234,17 +1529,15 @@ class _ExportTable extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    const columnWidths = <int, TableColumnWidth>{
-      0: FlexColumnWidth(1.35),
-      1: FlexColumnWidth(0.6),
-      2: FlexColumnWidth(1.6),
-      3: FlexColumnWidth(1.6),
-      4: FlexColumnWidth(0.9),
-      5: FlexColumnWidth(1.15),
-    };
-
     return Table(
-      columnWidths: columnWidths,
+      columnWidths: const <int, TableColumnWidth>{
+        0: FlexColumnWidth(1.35),
+        1: FlexColumnWidth(0.6),
+        2: FlexColumnWidth(1.6),
+        3: FlexColumnWidth(1.6),
+        4: FlexColumnWidth(0.9),
+        5: FlexColumnWidth(1.15),
+      },
       defaultVerticalAlignment: TableCellVerticalAlignment.middle,
       border: TableBorder.all(color: _border, width: 0.8),
       children: [
@@ -1275,8 +1568,8 @@ class _ExportTable extends StatelessWidget {
               _Cell(row.timeOut, accent: row.timeOut == 'Active'),
               _Cell(row.duration, bold: row.hasData),
               _Cell(
-                row.status,
-                accent: row.status == 'Late',
+                row.statusLabel,
+                accent: row.status == 'Late' || row.isEarlyOut,
                 leave: row.status == 'On Leave',
                 success: row.status == 'Present',
                 danger: row.status == 'Absent',

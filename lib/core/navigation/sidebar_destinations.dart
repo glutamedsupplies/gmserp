@@ -31,6 +31,12 @@ const _dashboard = SidebarDestination(
   route: AppRoutes.dashboard,
 );
 
+const _timeInQr = SidebarDestination(
+  label: 'Time-in QR code',
+  icon: Icons.qr_code_2_rounded,
+  route: AppRoutes.timeInQr,
+);
+
 const _settings = SidebarDestination(
   label: 'Settings',
   icon: Icons.settings_rounded,
@@ -109,6 +115,7 @@ List<SidebarDestination> destinationsForRole(UserRole? role) {
               icon: Icons.calendar_month_rounded,
               route: AppRoutes.timeCardCalendar,
             ),
+            _timeInQr,
           ],
         ),
         SidebarDestination(
@@ -176,6 +183,7 @@ List<SidebarDestination> destinationsForRole(UserRole? role) {
               icon: Icons.calendar_month_rounded,
               route: AppRoutes.timeCardCalendar,
             ),
+            _timeInQr,
           ],
         ),
         SidebarDestination(

@@ -23,13 +23,6 @@ class AppConstants {
   static const double authCardPadding = 32;
   static const double mobileHorizontalPadding = 20;
 
-  // Animation
-  static const Duration shortAnimation = Duration(milliseconds: 250);
-  static const Duration mediumAnimation = Duration(milliseconds: 400);
-
-  // Mock auth delay to simulate network latency
-  static const Duration mockNetworkDelay = Duration(milliseconds: 1200);
-
   /// How long a successful company-code unlock stays valid (employee/admin).
   static const Duration companyCodeSessionTtl = Duration(hours: 12);
 }

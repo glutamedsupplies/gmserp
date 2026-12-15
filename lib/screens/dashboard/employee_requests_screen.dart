@@ -58,48 +58,23 @@ class _EmployeeRequestsScreenState extends State<EmployeeRequestsScreen>
   int _loadGeneration = 0;
   Set<String> _trackedPendingKeys = {};
   bool _hadLoadedOnce = false;
-  Timer? _pollTimer;
+
+  /// Pending requests are always among a user's newest ones.
+  static const _recentLimit = 40;
 
   @override
-  void onPageActivated() {
-    if (preferRtdbPolling) {
-      Future.delayed(const Duration(milliseconds: 800), () {
-        if (mounted && TickerMode.valuesOf(context).enabled) _load();
-      });
-    } else {
-      _load();
-    }
-    _startPolling();
-  }
+  void onPageActivated() => _load();
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (!TickerMode.valuesOf(context).enabled) {
-      _loadGeneration++;
-      _stopPolling();
-    }
+    if (!TickerMode.valuesOf(context).enabled) _loadGeneration++;
   }
 
   @override
   void dispose() {
     _loadGeneration++;
-    _stopPolling();
     super.dispose();
-  }
-
-  void _startPolling() {
-    if (!preferRtdbPolling) return;
-    _pollTimer?.cancel();
-    _pollTimer = Timer.periodic(const Duration(seconds: 8), (_) {
-      if (!mounted || !TickerMode.valuesOf(context).enabled) return;
-      _load(refresh: true);
-    });
-  }
-
-  void _stopPolling() {
-    _pollTimer?.cancel();
-    _pollTimer = null;
   }
 
   bool _matchesCompany({
@@ -146,16 +121,22 @@ class _EmployeeRequestsScreenState extends State<EmployeeRequestsScreen>
         late List<TimeCardChangeRequest> timeEdits;
         late List<ClockRequest> clocks;
         if (preferRtdbPolling) {
-          leaves = await _leaveRepo.listByUserId(user.id);
+          leaves = await _leaveRepo.listByUserId(
+            user.id,
+            limit: _recentLimit,
+          );
           if (generation != _loadGeneration || !mounted) return;
-          timeEdits = await _timeChangeRepo.listByEmployeeId(user.id);
+          timeEdits = await _timeChangeRepo.listByEmployeeId(
+            user.id,
+            limit: _recentLimit,
+          );
           if (generation != _loadGeneration || !mounted) return;
-          clocks = await _clockRepo.listForUser(user.id);
+          clocks = await _clockRepo.listForUser(user.id, limit: _recentLimit);
         } else {
           final results = await Future.wait([
-            _leaveRepo.listByUserId(user.id),
-            _timeChangeRepo.listByEmployeeId(user.id),
-            _clockRepo.listForUser(user.id),
+            _leaveRepo.listByUserId(user.id, limit: _recentLimit),
+            _timeChangeRepo.listByEmployeeId(user.id, limit: _recentLimit),
+            _clockRepo.listForUser(user.id, limit: _recentLimit),
           ]);
           leaves = results[0] as List<LeaveRequest>;
           timeEdits = results[1] as List<TimeCardChangeRequest>;

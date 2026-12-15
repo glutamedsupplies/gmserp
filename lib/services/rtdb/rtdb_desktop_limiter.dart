@@ -1,16 +1,21 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
+
 import '../../core/utils/rtdb_platform.dart';
 
-/// Limits concurrent RTDB I/O on Windows/Linux so the Firebase C++ SDK does
-/// not abort when many requests run at once (e.g. opening Requests).
+/// Limits concurrent RTDB I/O on desktop. Windows reads and writes over
+/// HTTP, which handles parallel requests; Linux still goes through the
+/// Firebase C++ SDK, which aborts when many requests run at once.
 class RtdbDesktopLimiter {
   RtdbDesktopLimiter._();
 
   static int _inFlight = 0;
   static int _heavyLoadDepth = 0;
-  static const _maxConcurrent = 1;
   static final _waitQueue = <Completer<void>>[];
+
+  static int get _maxConcurrent =>
+      defaultTargetPlatform == TargetPlatform.windows ? 6 : 1;
 
   /// True while a screen is performing a multi-read load (e.g. Requests inbox).
   static bool get isHeavyLoading => _heavyLoadDepth > 0;

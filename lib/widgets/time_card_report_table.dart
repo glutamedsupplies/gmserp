@@ -194,11 +194,7 @@ class _TableBody extends StatelessWidget {
                 ),
               TableRowInkWell(
                 onTap: showEdit ? () => onEditRow?.call(row) : null,
-                child: _BodyCell(
-                  row.workDate,
-                  textTheme,
-                  bold: row.isToday,
-                ),
+                child: _BodyCell(row.workDate, textTheme, bold: row.isToday),
               ),
               TableRowInkWell(
                 onTap: showEdit ? () => onEditRow?.call(row) : null,
@@ -233,9 +229,9 @@ class _TableBody extends StatelessWidget {
               TableRowInkWell(
                 onTap: showEdit ? () => onEditRow?.call(row) : null,
                 child: _BodyCell(
-                  row.status,
+                  row.statusLabel,
                   textTheme,
-                  status: row.status,
+                  status: row.statusLabel,
                 ),
               ),
               if (showEdit)
@@ -310,11 +306,15 @@ class _BodyCell extends StatelessWidget {
     Color? color;
     if (status == 'Present') {
       color = AppColors.success;
-    } else if (status == 'Late') {
+    } else if (status == 'Late' ||
+        status == 'Late · Early Out' ||
+        status == 'Present · Early Out') {
       color = const Color(0xFFD97706);
     } else if (status == 'Absent') {
       color = AppColors.error;
-    } else if (status == 'On Leave' || status == 'Emergency') {
+    } else if (status == 'On Leave' ||
+        status == 'Emergency' ||
+        status == 'Pioneering Leave') {
       color = AppColors.primaryDark;
     } else if (status == 'Off') {
       color = mutedColor ?? AppColors.of(context).textSecondary;

@@ -7,6 +7,7 @@ import '../models/company_task.dart';
 import '../models/employee_time_card_profile.dart';
 import '../models/staff_assignment.dart';
 import '../models/time_card_profile_change.dart';
+import '../models/time_in_qr.dart';
 import '../models/user_model.dart';
 import '../models/user_role.dart';
 import 'rtdb/rtdb_paths.dart';
@@ -25,30 +26,100 @@ class CompanyRepository {
 
   static const String collectionName = RtdbPaths.companies;
 
+  /// Companies with this `layoutVersion` keep staff, roles and tasks in
+  /// [RtdbPaths.companyStaff], [RtdbPaths.companyRoles] and
+  /// [RtdbPaths.companyTasks]; older ones nest them under `companies/{docId}`.
+  static const int splitLayoutVersion = 2;
+
+  static bool _isSplit(Map<String, dynamic>? data) =>
+      parseFirebaseInt(data?['layoutVersion']) >= splitLayoutVersion;
+
   String _companyPath(String companyId) => '${RtdbPaths.companies}/$companyId';
 
-  String _staffPath(String companyDocId, String userId) =>
-      '${_companyPath(companyDocId)}/staff/$userId';
+  String _childRoot(_CompanyRef company, String legacyKey, String collection) =>
+      company.split
+      ? '$collection/${company.docId}'
+      : '${_companyPath(company.docId)}/$legacyKey';
 
-  String _taskFolderPath(String companyDocId, String taskId) =>
-      '${_companyPath(companyDocId)}/tasks/$taskId';
+  String _staffRoot(_CompanyRef company) =>
+      _childRoot(company, 'staff', RtdbPaths.companyStaff);
+
+  String _rolesRoot(_CompanyRef company) =>
+      _childRoot(company, 'roles', RtdbPaths.companyRoles);
+
+  String _tasksRoot(_CompanyRef company) =>
+      _childRoot(company, 'tasks', RtdbPaths.companyTasks);
+
+  String _staffPath(_CompanyRef company, String userId) =>
+      '${_staffRoot(company)}/$userId';
+
+  /// [legacyKey] children of every company, from whichever layout each uses.
+  Future<Map<String, Map<String, Map<String, dynamic>>>> _childrenByCompany(
+    Map<String, Map<String, dynamic>> companies,
+    String legacyKey,
+    String collection,
+  ) async {
+    final moved = companies.values.any(_isSplit)
+        ? await _rtdb.getChildren(collection)
+        : const <String, Map<String, dynamic>>{};
+    return {
+      for (final entry in companies.entries)
+        entry.key: mapOrListChildren(
+          _isSplit(entry.value) ? moved[entry.key] : entry.value[legacyKey],
+        ),
+    };
+  }
 
   Future<List<CompanyModel>> listCompaniesForMember({
     required String userId,
     String? email,
   }) async {
-    final all = await listCompanies();
-    final matches = <CompanyModel>[];
-    for (final company in all) {
-      try {
-        final assignment = await getAssignment(
-          companyId: company.id,
-          userId: userId,
-          email: email,
-        );
-        if (assignment != null) matches.add(company);
-      } catch (_) {}
+    final companies = await _rtdb.getChildren(RtdbPaths.companies);
+    // Split companies: read only this user's staff record in each.
+    final splitIds = [
+      for (final entry in companies.entries)
+        if (_isSplit(entry.value)) entry.key,
+    ];
+    final ownRecords = await Future.wait([
+      for (final docId in splitIds)
+        _rtdb.getMap('${RtdbPaths.companyStaff}/$docId/$userId'),
+    ]);
+    final memberIds = {
+      for (var i = 0; i < splitIds.length; i++)
+        if (ownRecords[i] != null) splitIds[i],
+    };
+
+    final needle = email?.trim().toLowerCase() ?? '';
+    bool listed(Map<String, Map<String, dynamic>> staff) =>
+        staff.containsKey(userId) ||
+        staff.entries.any((member) {
+          final assignment = StaffAssignment.fromFirestore(
+            id: member.key,
+            data: member.value,
+          );
+          return assignment.userId == userId ||
+              (needle.isNotEmpty &&
+                  assignment.email.trim().toLowerCase() == needle);
+        });
+    for (final entry in companies.entries) {
+      if (!_isSplit(entry.value) && listed(mapOrListChildren(entry.value['staff']))) {
+        memberIds.add(entry.key);
+      }
     }
+    // Staff saved under another key (older imports) are only found by
+    // scanning, so that full read is left for users found nowhere else.
+    if (memberIds.isEmpty && splitIds.isNotEmpty) {
+      final allStaff = await _rtdb.getChildren(RtdbPaths.companyStaff);
+      for (final docId in splitIds) {
+        if (listed(mapOrListChildren(allStaff[docId]))) memberIds.add(docId);
+      }
+    }
+
+    final matches = [
+      for (final entry in companies.entries)
+        if (memberIds.contains(entry.key))
+          CompanyModel.fromFirestore(id: entry.key, data: entry.value),
+    ]..sort((a, b) => a.name.compareTo(b.name));
     return matches;
   }
 
@@ -89,11 +160,10 @@ class CompanyRepository {
       }
     }
 
-    if (id.isNotEmpty) {
-      final all = await listCompanies();
-      for (final company in all) {
-        if (company.id == id) return company;
-      }
+    final match = await _findByCompanyId(id) ??
+        (id.isEmpty ? null : await _scanByCodeOrName(id));
+    if (match != null) {
+      return CompanyModel.fromFirestore(id: match.key, data: match.value);
     }
 
     throw StateError('Company not found.');
@@ -142,7 +212,7 @@ class CompanyRepository {
     String? newPassword,
     String? newStaffPassword,
   }) async {
-    final docId = await _resolveCompanyDocId(id);
+    final docId = (await _resolve(id)).docId;
     final data = <String, dynamic>{
       'name': name.trim(),
       'updatedAt': serverTimestamp(),
@@ -160,11 +230,36 @@ class CompanyRepository {
     required String companyId,
     required String logoUrl,
   }) async {
-    final docId = await _resolveCompanyDocId(companyId);
+    final docId = (await _resolve(companyId)).docId;
     await _rtdb.merge(_companyPath(docId), {
       'logoUrl': logoUrl,
       'updatedAt': serverTimestamp(),
     });
+  }
+
+  /// Latest company record with a time-in QR token, creating one if missing.
+  /// [regenerate] replaces it, invalidating every printed copy of the old one.
+  Future<CompanyModel> ensureTimeInQrToken(
+    String companyId, {
+    bool regenerate = false,
+  }) async {
+    final docId = (await _resolve(companyId)).docId;
+    final data = await _rtdb.getMap(_companyPath(docId)) ?? <String, dynamic>{};
+    final company = CompanyModel.fromFirestore(id: docId, data: data);
+    if (company.timeInQrToken.isNotEmpty && !regenerate) return company;
+    final token = TimeInQr.newToken();
+    await _rtdb.merge(_companyPath(docId), {'timeInQrToken': token});
+    return CompanyModel.fromFirestore(
+      id: docId,
+      data: {...data, 'timeInQrToken': token},
+    );
+  }
+
+  /// Fresh company record, bypassing any cached company list.
+  Future<CompanyModel?> fetchCompany(String companyId) async {
+    final docId = (await _resolve(companyId)).docId;
+    final data = await _rtdb.getMap(_companyPath(docId));
+    return data == null ? null : CompanyModel.fromFirestore(id: docId, data: data);
   }
 
   bool matchesFounderPassword({
@@ -201,23 +296,24 @@ class CompanyRepository {
       throw StateError('Incorrect company password.');
     }
 
-    final docId = await _resolveCompanyDocId(company.id);
-    final staff = await _rtdb.getChildren('${_companyPath(docId)}/staff');
-    for (final userId in staff.keys) {
-      await _rtdb.remove(_staffPath(docId, userId));
-    }
-    await _rtdb.remove(_companyPath(docId));
+    final docId = (await _resolve(company.id)).docId;
+    _splitRefs.removeWhere((_, ref) => ref.docId == docId);
+    await _rtdb.updatePaths({
+      '${RtdbPaths.companyStaff}/$docId': null,
+      '${RtdbPaths.companyRoles}/$docId': null,
+      '${RtdbPaths.companyTasks}/$docId': null,
+      _companyPath(docId): null,
+    });
   }
 
-  Future<List<StaffAssignment>> listStaff(String companyId) async {
-    final docId = await _resolveCompanyDocId(companyId);
-    return listStaffByDocumentId(docId);
-  }
+  Future<List<StaffAssignment>> listStaff(String companyId) async =>
+      _listStaff(await _resolve(companyId));
 
-  Future<List<StaffAssignment>> listStaffByDocumentId(String documentId) async {
-    final snapshot = await _rtdb.getChildren(
-      '${_companyPath(documentId)}/staff',
-    );
+  Future<List<StaffAssignment>> listStaffByDocumentId(String documentId) =>
+      listStaff(documentId);
+
+  Future<List<StaffAssignment>> _listStaff(_CompanyRef company) async {
+    final snapshot = await _rtdb.getChildren(_staffRoot(company));
     return snapshot.entries
         .map(
           (entry) =>
@@ -228,6 +324,11 @@ class CompanyRepository {
 
   Future<List<StaffMembershipListing>> listAllStaffMemberships() async {
     final children = await _rtdb.getChildren(RtdbPaths.companies);
+    final staffByCompany = await _childrenByCompany(
+      children,
+      'staff',
+      RtdbPaths.companyStaff,
+    );
     final listings = <StaffMembershipListing>[];
     for (final entry in children.entries) {
       try {
@@ -235,13 +336,15 @@ class CompanyRepository {
           id: entry.key,
           data: entry.value,
         );
-        final members = await listStaffByDocumentId(entry.key);
-        for (final assignment in members) {
+        for (final member in (staffByCompany[entry.key] ?? const {}).entries) {
           listings.add(
             StaffMembershipListing(
               companyDocumentId: entry.key,
               company: company,
-              assignment: assignment,
+              assignment: StaffAssignment.fromFirestore(
+                id: member.key,
+                data: member.value,
+              ),
             ),
           );
         }
@@ -255,16 +358,16 @@ class CompanyRepository {
     required String userId,
     String? email,
   }) async {
-    final docId = await _resolveCompanyDocId(companyId);
+    final company = await _resolve(companyId);
     try {
-      final data = await _rtdb.getMap(_staffPath(docId, userId));
+      final data = await _rtdb.getMap(_staffPath(company, userId));
       if (data != null) {
         return StaffAssignment.fromFirestore(id: userId, data: data);
       }
     } catch (_) {}
 
     try {
-      final staff = await listStaff(docId);
+      final staff = await _listStaff(company);
       final needle = email?.trim().toLowerCase();
       for (final member in staff) {
         if (member.userId == userId) return member;
@@ -282,8 +385,8 @@ class CompanyRepository {
     required String companyId,
     required StaffAssignment assignment,
   }) async {
-    final docId = await _resolveCompanyDocId(companyId);
-    await _rtdb.merge(_staffPath(docId, assignment.userId), {
+    final company = await _resolve(companyId);
+    await _rtdb.merge(_staffPath(company, assignment.userId), {
       ...assignment.toFirestore(),
       'userId': assignment.userId,
       'updatedAt': serverTimestamp(),
@@ -307,14 +410,15 @@ class CompanyRepository {
     String actorName = '',
     List<String> recipientIds = const [],
   }) async {
-    final docId = await _resolveCompanyDocId(companyId);
+    final company = await _resolve(companyId);
+    final docId = company.docId;
     final existing = await getAssignment(companyId: companyId, userId: userId);
     if (existing == null) {
       throw StateError('Could not load the existing employee rate. Try again.');
     }
     final previousProfile = existing.timeCardProfile;
 
-    final staffPath = _staffPath(docId, userId);
+    final staffPath = _staffPath(company, userId);
     final rateChanged = profile.dailyRate != previousProfile.dailyRate;
     final effective = profile.rateEffectiveFrom;
     if (!profile.dailyRate.isFinite || profile.dailyRate < 0) {
@@ -385,8 +489,9 @@ class CompanyRepository {
 
     final out = <String, int>{};
     for (final entry in byCompany.entries) {
-      final docId = await _resolveCompanyDocId(entry.key);
-      final staff = await _rtdb.getChildren('${_companyPath(docId)}/staff');
+      final staff = await _rtdb.getChildren(
+        _staffRoot(await _resolve(entry.key)),
+      );
       for (final userId in entry.value) {
         final data = staff[userId];
         final count = data == null
@@ -402,8 +507,8 @@ class CompanyRepository {
     required String companyId,
     required String userId,
   }) async {
-    final docId = await _resolveCompanyDocId(companyId);
-    await _rtdb.merge(_staffPath(docId, userId), {
+    final company = await _resolve(companyId);
+    await _rtdb.merge(_staffPath(company, userId), {
       'clockDeclineCount': increment(1),
       'updatedAt': serverTimestamp(),
     });
@@ -413,8 +518,8 @@ class CompanyRepository {
     required String companyId,
     required String userId,
   }) async {
-    final docId = await _resolveCompanyDocId(companyId);
-    await _rtdb.merge(_staffPath(docId, userId), {
+    final company = await _resolve(companyId);
+    await _rtdb.merge(_staffPath(company, userId), {
       'clockDeclineCount': 0,
       'updatedAt': serverTimestamp(),
     });
@@ -472,25 +577,36 @@ class CompanyRepository {
     required String companyId,
     required String userId,
   }) async {
-    final docId = await _resolveCompanyDocId(companyId);
-    await _rtdb.remove(_staffPath(docId, userId));
+    await _rtdb.remove(_staffPath(await _resolve(companyId), userId));
   }
 
   Future<void> removeUserFromAllCompanies({required String userId}) async {
+    RtdbService.invalidateCollections({
+      RtdbPaths.companies,
+      RtdbPaths.companyStaff,
+    });
     final children = await _rtdb.getChildren(RtdbPaths.companies);
-    for (final companyId in children.keys) {
+    final staffByCompany = await _childrenByCompany(
+      children,
+      'staff',
+      RtdbPaths.companyStaff,
+    );
+    for (final entry in children.entries) {
+      if (!(staffByCompany[entry.key]?.containsKey(userId) ?? false)) continue;
       try {
-        final path = _staffPath(companyId, userId);
-        final existing = await _rtdb.getMap(path);
-        if (existing != null) {
-          await _rtdb.remove(path);
-        }
+        final company = (docId: entry.key, split: _isSplit(entry.value));
+        await _rtdb.remove(_staffPath(company, userId));
       } catch (_) {}
     }
   }
 
   Future<List<CompanyTaskListing>> listAllTasks() async {
     final children = await _rtdb.getChildren(RtdbPaths.companies);
+    final tasksByCompany = await _childrenByCompany(
+      children,
+      'tasks',
+      RtdbPaths.companyTasks,
+    );
     final listings = <CompanyTaskListing>[];
     for (final entry in children.entries) {
       try {
@@ -498,13 +614,7 @@ class CompanyRepository {
           id: entry.key,
           data: entry.value,
         );
-        final tasks = [
-          ..._tasksFromCompany(entry.value),
-          ...await _folderTasks(entry.key),
-        ];
-        final seen = <String>{};
-        for (final task in tasks) {
-          if (!seen.add(task.id)) continue;
+        for (final task in _tasks(tasksByCompany[entry.key])) {
           listings.add(CompanyTaskListing(company: company, task: task));
         }
       } catch (_) {}
@@ -521,6 +631,11 @@ class CompanyRepository {
 
   Future<List<CompanyRoleListing>> listAllRoles() async {
     final children = await _rtdb.getChildren(RtdbPaths.companies);
+    final rolesByCompany = await _childrenByCompany(
+      children,
+      'roles',
+      RtdbPaths.companyRoles,
+    );
     final listings = <CompanyRoleListing>[];
     for (final entry in children.entries) {
       try {
@@ -528,8 +643,7 @@ class CompanyRepository {
           id: entry.key,
           data: entry.value,
         );
-        final roles = _rolesFromCompany(entry.value);
-        for (final role in roles) {
+        for (final role in _roles(rolesByCompany[entry.key])) {
           listings.add(CompanyRoleListing(company: company, role: role));
         }
       } catch (_) {}
@@ -547,9 +661,9 @@ class CompanyRepository {
   }
 
   Future<List<CompanyJobRole>> listRoles(String companyId) async {
-    final docId = await _resolveCompanyDocId(companyId);
-    final data = await _rtdb.getMap(_companyPath(docId));
-    final roles = _rolesFromCompany(data);
+    final roles = _roles(
+      await _rtdb.getChildren(_rolesRoot(await _resolve(companyId))),
+    );
     roles.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
     return roles;
   }
@@ -564,10 +678,8 @@ class CompanyRepository {
       name: name.trim(),
       description: description.trim(),
     );
-    final docId = await _resolveCompanyDocId(companyId);
-    await _rtdb.merge(_companyPath(docId), {
-      'roles/${role.id}': role.toFirestore(),
-    });
+    final company = await _resolve(companyId);
+    await _rtdb.set('${_rolesRoot(company)}/${role.id}', role.toFirestore());
     return role;
   }
 
@@ -581,9 +693,9 @@ class CompanyRepository {
       name: name.trim(),
       description: description.trim(),
     );
-    final docId = await _resolveCompanyDocId(companyId);
-    final payload = updated.toFirestore();
-    await _rtdb.merge(_companyPath(docId), {'roles/${role.id}': payload});
+    final company = await _resolve(companyId);
+    final docId = company.docId;
+    await _rtdb.set('${_rolesRoot(company)}/${role.id}', updated.toFirestore());
 
     if (updated.name != role.name) {
       final fanOutErrors = <Object>[];
@@ -632,25 +744,19 @@ class CompanyRepository {
     required String companyId,
     required String roleId,
   }) async {
-    final docId = await _resolveCompanyDocId(companyId);
-    await _rtdb.remove('${_companyPath(docId)}/roles/$roleId');
+    await _rtdb.remove('${_rolesRoot(await _resolve(companyId))}/$roleId');
   }
 
   Future<List<CompanyTask>> listTasks(String companyId) async {
-    final docId = await _resolveCompanyDocId(companyId);
-    final data = await _rtdb.getMap(_companyPath(docId));
-    final tasks = [..._tasksFromCompany(data), ...await _folderTasks(docId)];
-    final seen = <String>{};
-    final unique = [
-      for (final task in tasks)
-        if (seen.add(task.id)) task,
-    ];
-    unique.sort((a, b) {
+    final tasks = _tasks(
+      await _rtdb.getChildren(_tasksRoot(await _resolve(companyId))),
+    );
+    tasks.sort((a, b) {
       final aDate = a.createdAt ?? DateTime.fromMillisecondsSinceEpoch(0);
       final bDate = b.createdAt ?? DateTime.fromMillisecondsSinceEpoch(0);
       return bDate.compareTo(aDate);
     });
-    return unique;
+    return tasks;
   }
 
   Future<CompanyTask> addTask({
@@ -670,9 +776,8 @@ class CompanyRepository {
       createdAt: now,
     );
     final payload = {...task.toFirestore(), 'createdAt': now.toIso8601String()};
-    final docId = await _resolveCompanyDocId(companyId);
-    await _rtdb.merge(_companyPath(docId), {'tasks/${task.id}': payload});
-    await _rtdb.merge(_taskFolderPath(docId, task.id), payload);
+    final company = await _resolve(companyId);
+    await _rtdb.set('${_tasksRoot(company)}/${task.id}', payload);
     return task;
   }
 
@@ -697,9 +802,8 @@ class CompanyRepository {
         'createdAt': updated.createdAt!.toIso8601String(),
       'updatedAt': updated.updatedAt!.toIso8601String(),
     };
-    final docId = await _resolveCompanyDocId(companyId);
-    await _rtdb.merge(_companyPath(docId), {'tasks/${task.id}': payload});
-    await _rtdb.merge(_taskFolderPath(docId, task.id), payload);
+    final company = await _resolve(companyId);
+    await _rtdb.set('${_tasksRoot(company)}/${task.id}', payload);
     return updated;
   }
 
@@ -707,109 +811,150 @@ class CompanyRepository {
     required String companyId,
     required String taskId,
   }) async {
-    final docId = await _resolveCompanyDocId(companyId);
-    await _rtdb.remove('${_companyPath(docId)}/tasks/$taskId');
-    try {
-      await _rtdb.remove(_taskFolderPath(docId, taskId));
-    } catch (_) {}
+    await _rtdb.remove('${_tasksRoot(await _resolve(companyId))}/$taskId');
   }
 
-  Future<String> _resolveCompanyDocId(String companyId) async {
+  /// Moves every company still on the nested layout to
+  /// [splitLayoutVersion]. Each company's copy, delete and flag go in one
+  /// atomic write, so no reader ever sees it half-moved. App builds that
+  /// predate the split layout stop seeing staff, roles and tasks afterwards.
+  Future<CompanyLayoutMigrationResult> migrateToSplitLayout() async {
+    RtdbService.invalidateCollections({RtdbPaths.companies});
+    final docIds = (await _rtdb.getChildren(RtdbPaths.companies)).keys;
+    var companies = 0, staff = 0, roles = 0, tasks = 0;
+    final failures = <String>[];
+    for (final docId in docIds) {
+      try {
+        final data = await _rtdb.getMap(_companyPath(docId));
+        if (data == null || _isSplit(data)) continue;
+        final moved = {
+          RtdbPaths.companyStaff: mapOrListChildren(data['staff']),
+          RtdbPaths.companyRoles: mapOrListChildren(data['roles']),
+          RtdbPaths.companyTasks: mapOrListChildren(data['tasks']),
+        };
+        await _rtdb.updatePaths({
+          for (final entry in moved.entries)
+            '${entry.key}/$docId': entry.value.isEmpty ? null : entry.value,
+          '${_companyPath(docId)}/staff': null,
+          '${_companyPath(docId)}/roles': null,
+          '${_companyPath(docId)}/tasks': null,
+          '${_companyPath(docId)}/layoutVersion': splitLayoutVersion,
+        });
+        companies++;
+        staff += moved[RtdbPaths.companyStaff]!.length;
+        roles += moved[RtdbPaths.companyRoles]!.length;
+        tasks += moved[RtdbPaths.companyTasks]!.length;
+      } catch (error) {
+        failures.add('$docId: $error');
+      }
+    }
+    return CompanyLayoutMigrationResult(
+      companies: companies,
+      staff: staff,
+      roles: roles,
+      tasks: tasks,
+      failures: failures,
+    );
+  }
+
+  /// Companies never move back to the nested layout, so split ones are
+  /// remembered instead of re-reading the company record.
+  final Map<String, _CompanyRef> _splitRefs = {};
+
+  Future<_CompanyRef> _resolve(String companyId) async {
+    final remembered = _splitRefs[companyId];
+    if (remembered != null) return remembered;
+    final ref = await _lookup(companyId);
+    if (ref.split) _splitRefs[companyId] = ref;
+    return ref;
+  }
+
+  Future<_CompanyRef> _lookup(String companyId) async {
     final raw = companyId.trim();
     final id = CompanyId.normalize(raw);
     for (final key in {id, raw, companyId}) {
       if (key.isEmpty) continue;
       final data = await _rtdb.getMap(_companyPath(key));
-      if (data != null) return key;
+      if (data != null) return (docId: key, split: _isSplit(data));
     }
-    if (id.isNotEmpty) {
-      final all = await listCompanies();
-      for (final company in all) {
-        if (company.id == id) {
-          return company.firestoreId;
-        }
-      }
+    final byCode = await _findByCompanyId(id);
+    if (byCode != null) {
+      return (docId: byCode.key, split: _isSplit(byCode.value));
     }
-    final children = await _rtdb.getChildren(RtdbPaths.companies);
+    final scanned = await _scanByCodeOrName(raw);
+    if (scanned != null) {
+      return (docId: scanned.key, split: _isSplit(scanned.value));
+    }
+    return (docId: id.isNotEmpty ? id : raw, split: false);
+  }
+
+  /// Last resort for records whose stored code is not normalized, or a
+  /// lookup by company name: reads the whole company list.
+  Future<MapEntry<String, Map<String, dynamic>>?> _scanByCodeOrName(
+    String raw,
+  ) async {
+    final id = CompanyId.normalize(raw);
     final needle = raw.toLowerCase();
-    for (final entry in children.entries) {
+    for (final entry in (await _rtdb.getChildren(RtdbPaths.companies)).entries) {
       final data = entry.value;
       final name = data['name']?.toString().trim().toLowerCase() ?? '';
       final stored = CompanyId.normalize(data['companyId']?.toString() ?? '');
-      if (name == needle || (id.isNotEmpty && stored == id)) {
-        return entry.key;
-      }
+      if (name == needle || (id.isNotEmpty && stored == id)) return entry;
     }
-    return id.isNotEmpty ? id : raw;
+    return null;
   }
 
-  Future<List<CompanyTask>> _folderTasks(String companyId) async {
-    try {
-      final folder = await _rtdb.getChildren(
-        '${_companyPath(companyId)}/tasks',
+  /// The company whose record's `companyId` or `id` is [id], by index.
+  Future<MapEntry<String, Map<String, dynamic>>?> _findByCompanyId(
+    String id,
+  ) async {
+    if (id.isEmpty) return null;
+    for (final field in const ['companyId', 'id']) {
+      final matches = await _rtdb.queryChildren(
+        RtdbPaths.companies,
+        orderBy: field,
+        equalTo: id,
       );
-      return folder.entries
-          .map(
-            (entry) =>
-                CompanyTask.fromFirestore(id: entry.key, data: entry.value),
-          )
-          .toList();
-    } catch (_) {
-      return [];
+      if (matches.isNotEmpty) return matches.entries.first;
     }
+    return null;
   }
 
-  List<CompanyTask> _tasksFromCompany(Map<String, dynamic>? data) {
-    if (data == null) return [];
-    final tasks = <String, CompanyTask>{};
+  static List<CompanyTask> _tasks(Map<String, Map<String, dynamic>>? raw) => [
+    for (final entry in (raw ?? const {}).entries)
+      CompanyTask.fromFirestore(id: entry.key, data: entry.value),
+  ];
 
-    void add(String id, dynamic value) {
-      final taskId = id.trim();
-      if (taskId.isEmpty || value is! Map) return;
-      tasks[taskId] = CompanyTask.fromFirestore(
-        id: taskId,
-        data: Map<String, dynamic>.from(value),
-      );
-    }
+  static List<CompanyJobRole> _roles(Map<String, Map<String, dynamic>>? raw) =>
+      [
+        for (final entry in (raw ?? const {}).entries)
+          CompanyJobRole.fromFirestore(id: entry.key, data: entry.value),
+      ];
+}
 
-    for (final entry in mapOrListChildren(data['tasks']).entries) {
-      add(entry.key, entry.value);
-    }
+typedef _CompanyRef = ({String docId, bool split});
 
-    for (final entry in data.entries) {
-      final key = entry.key.toString();
-      if (key.startsWith('tasks.') && key.length > 6) {
-        add(key.substring(6), entry.value);
-      }
-    }
+class CompanyLayoutMigrationResult {
+  const CompanyLayoutMigrationResult({
+    required this.companies,
+    required this.staff,
+    required this.roles,
+    required this.tasks,
+    required this.failures,
+  });
 
-    return tasks.values.toList();
-  }
+  final int companies;
+  final int staff;
+  final int roles;
+  final int tasks;
+  final List<String> failures;
 
-  List<CompanyJobRole> _rolesFromCompany(Map<String, dynamic>? data) {
-    if (data == null) return [];
-    final roles = <String, CompanyJobRole>{};
-
-    void add(String id, dynamic value) {
-      final roleId = id.trim();
-      if (roleId.isEmpty || value is! Map) return;
-      roles[roleId] = CompanyJobRole.fromFirestore(
-        id: roleId,
-        data: Map<String, dynamic>.from(value),
-      );
-    }
-
-    for (final entry in mapOrListChildren(data['roles']).entries) {
-      add(entry.key, entry.value);
-    }
-
-    for (final entry in data.entries) {
-      final key = entry.key.toString();
-      if (key.startsWith('roles.') && key.length > 6) {
-        add(key.substring(6), entry.value);
-      }
-    }
-
-    return roles.values.toList();
+  String get summary {
+    final moved =
+        'Moved $companies ${companies == 1 ? 'company' : 'companies'}: '
+        '$staff staff, $roles roles, $tasks tasks.';
+    return failures.isEmpty
+        ? moved
+        : '$moved ${failures.length} failed: ${failures.join('; ')}';
   }
 }

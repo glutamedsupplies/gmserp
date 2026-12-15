@@ -2,10 +2,11 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../core/utils/firebase_data.dart';
-import '../core/utils/rtdb_platform.dart';
-import '../services/rtdb/rtdb_service.dart';
+import '../services/rtdb/rtdb_change_feed.dart';
+import '../services/rtdb/rtdb_paths.dart';
 import '../services/announcement_live_updates.dart';
 import '../models/announcement.dart';
+import '../models/loaded_periods.dart';
 import '../models/time_entry.dart';
 import '../providers/auth_provider.dart';
 import '../providers/company_provider.dart';
@@ -71,14 +72,11 @@ class _CompanyAnnouncementOverlayState
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || _session != session) return;
         _updates = AnnouncementLiveUpdates(
-          changes: preferRtdbPolling
-              ? const Stream<void>.empty()
-              : RtdbService().watchChanges([
-                  'announcements',
-                  'announcementReads/${user!.id}',
-                ]),
+          changes: RtdbChangeFeed.instance.watch([
+            RtdbPaths.announcements,
+            '${RtdbPaths.announcementReads}/${user!.id}',
+          ]),
           refresh: refreshRealtimeData,
-          retryInterval: Duration(seconds: preferRtdbPolling ? 2 : 15),
         )..start();
       });
     }
@@ -90,27 +88,27 @@ class _CompanyAnnouncementOverlayState
     final user = context.read<AuthProvider>().user;
     final company = context.read<CompanyProvider>().selectedCompany;
     if (user == null || company == null) return;
-    try {
-      RtdbService.clearReadCache();
-      final items = await _repository.listForRecipient(user.id);
-      final read = await _readStore.load(user.id);
-      if (!mounted || generation != _generation) return;
-      setState(() {
-        _dismissed.addAll(read);
-        _items = items
-            .where(
-              (item) => matchesCompanyRef(
-                storedCompanyId: item.companyId,
-                storedDocumentId: item.companyDocumentId,
-                companyId: company.id,
-                companyDocumentId: company.firestoreId,
-              ),
-            )
-            .toList();
-      });
-    } catch (_) {
-      // Preserve the last successful result and retry on the next refresh.
-    }
+    // Errors propagate so AnnouncementLiveUpdates schedules a retry; the last
+    // successful result stays on screen meanwhile.
+    final items = await _repository.listForRecipient(
+      user.id,
+      since: recentFeedStart(DateTime.now()),
+    );
+    final read = await _readStore.load(user.id);
+    if (!mounted || generation != _generation) return;
+    setState(() {
+      _dismissed.addAll(read);
+      _items = items
+          .where(
+            (item) => matchesCompanyRef(
+              storedCompanyId: item.companyId,
+              storedDocumentId: item.companyDocumentId,
+              companyId: company.id,
+              companyDocumentId: company.firestoreId,
+            ),
+          )
+          .toList();
+    });
   }
 
   @override

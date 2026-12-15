@@ -8,6 +8,8 @@ import '../models/company_model.dart';
 import '../models/employee_time_card_profile.dart';
 import '../models/employee_day_schedule_override.dart';
 import '../models/leave_request.dart';
+import '../models/loaded_periods.dart';
+import '../models/time_card_salary.dart';
 import '../models/time_card_schedule.dart';
 import '../models/time_entry.dart';
 import '../models/user_model.dart';
@@ -46,6 +48,9 @@ class TimeEntryProvider extends ChangeNotifier {
   ClockRequest? pendingClockIn;
   ClockRequest? pendingClockOut;
 
+  /// Bumped by [clear] so a reload started before sign-out is dropped.
+  int _session = 0;
+
   Duration get todayWorked => sumEntriesDuration(todayEntries);
 
   Duration get weekWorked => sumEntriesInRange(
@@ -54,16 +59,23 @@ class TimeEntryProvider extends ChangeNotifier {
     DateTime.now(),
   );
 
-  Duration get monthWorked => sumEntriesInRange(
+  Duration get cutoffWorked => sumEntriesInRange(
     allEntries,
-    startOfMonth(DateTime.now()),
+    cutoffBounds(DateTime.now()).start,
     DateTime.now(),
   );
+
+  /// Date ranges held in [allEntries]; older periods are added on request.
+  final LoadedPeriods _periods = LoadedPeriods();
+  bool isLoadingPeriod = false;
+
+  bool hasLoadedPeriod(DateTime start, DateTime end) =>
+      _periods.covers(start, end);
 
   /// True when today already has a closed attendance session.
   bool get hasCompletedToday => todayEntries.any((entry) => !entry.isOpen);
 
-  /// True when the employee may submit a new time-in request for today.
+  /// True when the employee may time in for today.
   bool get canClockInToday =>
       (activeEntry == null || hasStaleOpenEntry) &&
       todayEntries.isEmpty &&
@@ -116,11 +128,11 @@ class TimeEntryProvider extends ChangeNotifier {
         for (final item in todayEntries)
           if (item.id == closed.id) closed else item,
       ];
-      try {
-        await _reloadLists(user: user, company: company);
-      } catch (_) {
-        // The clock-out has already been saved.
-      }
+      recentEntries = [
+        for (final item in recentEntries)
+          if (item.id == closed.id) closed else item,
+      ];
+      _reloadInBackground(user: user, company: company);
       return true;
     } catch (error) {
       errorMessage = _clockRequestErrorMessage(
@@ -198,10 +210,12 @@ class TimeEntryProvider extends ChangeNotifier {
   }
 
   void clear() {
+    _session++;
     activeEntry = null;
     todayEntries = [];
     recentEntries = [];
     allEntries = [];
+    _periods.clear();
     pendingClockIn = null;
     pendingClockOut = null;
     errorMessage = null;
@@ -210,6 +224,33 @@ class TimeEntryProvider extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<List<TimeEntry>> _fetchLoadedPeriods({
+    required UserModel user,
+    required CompanyModel company,
+  }) async {
+    final batches = await Future.wait([
+      for (final range in _periods.ranges)
+        _repository.listForUserPeriod(
+          userId: user.id,
+          companyId: company.id,
+          companyDocumentId: company.firestoreId,
+          start: parseWorkDateString(range.start)!,
+          end: parseWorkDateString(range.end)!,
+        ),
+    ]);
+    final byId = {
+      for (final batch in batches)
+        for (final entry in batch) entry.id: entry,
+    };
+    return byId.values.toList()..sort((a, b) {
+      final aDate = a.timeOut ?? a.timeIn;
+      final bDate = b.timeOut ?? b.timeIn;
+      return bDate.compareTo(aDate);
+    });
+  }
+
+  /// Loads the current cut-off (see [defaultLoadRange]) plus any older
+  /// periods already requested with [loadPeriod] for this user and company.
   Future<void> loadDetailsForCompany({
     required UserModel user,
     required CompanyModel company,
@@ -217,6 +258,10 @@ class TimeEntryProvider extends ChangeNotifier {
     if (!isRealtimeRefresh) isLoading = true;
     errorMessage = null;
     notifyListeners();
+
+    _periods.useOwner('${user.id}:${company.id}');
+    final range = defaultLoadRange(DateTime.now());
+    _periods.add(range.start, range.end);
 
     try {
       final workDate = formatWorkDate(DateTime.now());
@@ -232,11 +277,7 @@ class TimeEntryProvider extends ChangeNotifier {
           workDate: workDate,
           companyDocumentId: company.firestoreId,
         ),
-        _repository.listAllForCompany(
-          userId: user.id,
-          companyId: company.id,
-          companyDocumentId: company.firestoreId,
-        ),
+        _fetchLoadedPeriods(user: user, company: company),
         _clockRequests.findPendingClockIn(
           userId: user.id,
           companyId: company.id,
@@ -277,41 +318,85 @@ class TimeEntryProvider extends ChangeNotifier {
     }
   }
 
-  Future<bool> requestClockIn({
+  /// Downloads one older period the user asked for and keeps it loaded.
+  Future<void> loadPeriod({
     required UserModel user,
     required CompanyModel company,
-    required String note,
+    required DateTime start,
+    required DateTime end,
+  }) async {
+    if (isLoadingPeriod) return;
+    isLoadingPeriod = true;
+    errorMessage = null;
+    notifyListeners();
+    try {
+      final entries = await _repository.listForUserPeriod(
+        userId: user.id,
+        companyId: company.id,
+        companyDocumentId: company.firestoreId,
+        start: start,
+        end: end,
+      );
+      _periods.useOwner('${user.id}:${company.id}');
+      _periods.add(start, end);
+      final ids = {for (final entry in entries) entry.id};
+      allEntries = [
+        ...entries,
+        ...allEntries.where((entry) => !ids.contains(entry.id)),
+      ];
+    } catch (_) {
+      errorMessage = 'Unable to load time card records for that period.';
+    } finally {
+      isLoadingPeriod = false;
+      notifyListeners();
+    }
+  }
+
+  /// Saves today's time in immediately, without an approval request.
+  Future<bool> clockIn({
+    required UserModel user,
+    required CompanyModel company,
     EmployeeWeeklySchedule? weeklySchedule,
     TimeCardSchedule? globalSchedule,
     List<LeaveRequest> leaves = const [],
     List<EmployeeDayScheduleOverride> dayOverrides = const [],
   }) async {
+    if (isSaving) return false;
+    final at = DateTime.now();
+    final global = globalSchedule ?? TimeCardSchedule.defaults;
+    final blockReason = clockInBlockReasonFor(
+      at: at,
+      weeklySchedule: weeklySchedule,
+      globalSchedule: global,
+      leaves: leaves,
+      dayOverrides: dayOverrides,
+      employeeId: user.id,
+    );
+    if (blockReason != null) {
+      errorMessage = clockInBlockedMessage(
+        at: at,
+        reason: blockReason,
+        dayOverrides: dayOverrides,
+        employeeId: user.id,
+        weeklySchedule: weeklySchedule,
+        globalSchedule: global,
+      );
+      notifyListeners();
+      return false;
+    }
+
     isSaving = true;
     errorMessage = null;
     notifyListeners();
-
     try {
-      pendingClockIn = await _clockRequests.submitClockIn(
-        user: user,
-        company: company,
-        note: note,
-        weeklySchedule: weeklySchedule,
-        globalSchedule: globalSchedule,
-        leaves: leaves,
-        dayOverrides: dayOverrides,
-      );
-      try {
-        await _reloadLists(user: user, company: company);
-      } catch (_) {
-        // Request already saved; a refresh glitch should not look like failure.
-      }
+      final entry = await _repository.clockIn(user: user, company: company);
+      activeEntry = entry;
+      todayEntries = [entry, ...todayEntries];
+      recentEntries = [entry, ...recentEntries];
+      _reloadInBackground(user: user, company: company);
       return true;
     } catch (error) {
-      errorMessage = _clockRequestErrorMessage(
-        error,
-        'Could not submit time-in request.',
-      );
-      notifyListeners();
+      errorMessage = _clockRequestErrorMessage(error, 'Could not save time in.');
       return false;
     } finally {
       isSaving = false;
@@ -328,7 +413,7 @@ class TimeEntryProvider extends ChangeNotifier {
     if (!canClockOutToday) {
       errorMessage = pendingClockOut != null
           ? 'Your time-out request is already pending approval.'
-          : 'Submit a time-in request for today before timing out.';
+          : 'Time in for today before timing out.';
       notifyListeners();
       return false;
     }
@@ -345,11 +430,7 @@ class TimeEntryProvider extends ChangeNotifier {
         entryId: activeEntry?.id,
         requestedAt: requestedAt,
       );
-      try {
-        await _reloadLists(user: user, company: company);
-      } catch (_) {
-        // Request already saved; a refresh glitch should not look like failure.
-      }
+      _reloadInBackground(user: user, company: company);
       return true;
     } catch (error) {
       errorMessage = _clockRequestErrorMessage(
@@ -364,10 +445,23 @@ class TimeEntryProvider extends ChangeNotifier {
     }
   }
 
+  /// Confirms a saved change with fresh data without holding up the tap.
+  void _reloadInBackground({
+    required UserModel user,
+    required CompanyModel company,
+  }) {
+    _reloadLists(user: user, company: company).then(
+      (_) => notifyListeners(),
+      // The change itself is saved; the next refresh catches up.
+      onError: (Object _) {},
+    );
+  }
+
   Future<void> _reloadLists({
     required UserModel user,
     required CompanyModel company,
   }) async {
+    final session = _session;
     final workDate = formatWorkDate(DateTime.now());
     final results = await Future.wait([
       _repository.getOpenEntry(
@@ -397,6 +491,7 @@ class TimeEntryProvider extends ChangeNotifier {
         workDate: workDate,
       ),
     ]);
+    if (session != _session) return;
     activeEntry = results[0] as TimeEntry?;
     todayEntries = results[1] as List<TimeEntry>;
     recentEntries = results[2] as List<TimeEntry>;

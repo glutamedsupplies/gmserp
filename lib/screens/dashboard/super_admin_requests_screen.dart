@@ -6,13 +6,16 @@ import 'package:provider/provider.dart';
 import '../../core/constants/app_routes.dart';
 import '../../core/theme/app_colors.dart';
 import '../../core/utils/active_page_load.dart';
+import '../../core/utils/realtime_refresh.dart';
 import '../../core/utils/rtdb_platform.dart';
 import '../../core/utils/snackbar_helper.dart';
 import '../../models/clock_request.dart';
 import '../../models/company_model.dart';
 import '../../models/leave_request.dart';
+import '../../models/loaded_periods.dart';
 import '../../models/staff_assignment.dart';
 import '../../models/time_card_change_request.dart';
+import '../../models/time_card_salary.dart';
 import '../../models/time_entry.dart';
 import '../../models/user_role.dart';
 import '../../providers/auth_provider.dart';
@@ -20,11 +23,13 @@ import '../../providers/company_provider.dart';
 import '../../services/clock_request_repository.dart';
 import '../../services/leave_request_repository.dart';
 import '../../services/time_card_change_request_repository.dart';
+import '../../services/time_entry_repository.dart';
 import '../../services/rtdb/rtdb_desktop_limiter.dart';
 import '../../widgets/app_loading_card.dart';
 import '../../widgets/compact_page.dart';
 import '../../widgets/dashboard_scaffold.dart';
 import '../../widgets/lazy_list_pager.dart';
+import '../../widgets/load_older_prompt.dart';
 
 class SuperAdminRequestsScreen extends StatefulWidget {
   const SuperAdminRequestsScreen({
@@ -62,6 +67,7 @@ class _SuperAdminRequestsScreenState extends State<SuperAdminRequestsScreen>
   final _leaveRepo = LeaveRequestRepository();
   final _timeChangeRepo = TimeCardChangeRequestRepository();
   final _clockRepo = ClockRequestRepository();
+  final _timeEntryRepo = TimeEntryRepository();
   final _searchController = TextEditingController();
   final _focusKey = GlobalKey();
   late final LazyListPager _pager;
@@ -70,6 +76,7 @@ class _SuperAdminRequestsScreenState extends State<SuperAdminRequestsScreen>
   List<TimeCardChangeRequest> _timeRequests = [];
   List<ClockRequest> _clockRequests = [];
   final Map<String, int> _clockDeclines = {};
+  final Set<String> _busy = {};
   bool _loading = true;
   String? _error;
   String _companyFilter = 'All';
@@ -80,6 +87,23 @@ class _SuperAdminRequestsScreenState extends State<SuperAdminRequestsScreen>
   String? _focusId;
   bool _didApplyFocus = false;
   int _loadGeneration = 0;
+
+  /// Oldest `createdAt` downloaded; pending requests are always included.
+  DateTime _since = cutoffBounds(DateTime.now()).start;
+  bool _loadingOlder = false;
+
+  Future<void> _loadOlder() async {
+    if (_loadingOlder) return;
+    setState(() {
+      _loadingOlder = true;
+      _since = previousCutoffStart(_since);
+    });
+    try {
+      await runRealtimeRefresh(_load);
+    } finally {
+      if (mounted) setState(() => _loadingOlder = false);
+    }
+  }
 
   static const _allCompanies = 'All';
 
@@ -108,13 +132,7 @@ class _SuperAdminRequestsScreenState extends State<SuperAdminRequestsScreen>
   @override
   void onPageActivated() {
     context.read<CompanyProvider>().loadCompanies(force: false);
-    if (preferRtdbPolling) {
-      Future.delayed(const Duration(milliseconds: 1200), () {
-        if (mounted && TickerMode.valuesOf(context).enabled) _load();
-      });
-    } else {
-      _load();
-    }
+    _load();
   }
 
   @override
@@ -173,22 +191,23 @@ class _SuperAdminRequestsScreenState extends State<SuperAdminRequestsScreen>
       _error = null;
       if (!isRealtimeRefresh) _pager.reset();
     });
-    try {
+      try {
       await RtdbDesktopLimiter.runHeavy(() async {
         late List<LeaveRequest> leaves;
         late List<TimeCardChangeRequest> times;
         late List<ClockRequest> clocks;
+        final since = _since;
         if (preferRtdbPolling) {
-          leaves = await _leaveRepo.listAll();
+          leaves = await _leaveRepo.listSince(since);
           if (generation != _loadGeneration || !mounted) return;
-          times = await _timeChangeRepo.listAll(hydrate: false);
+          times = await _timeChangeRepo.listSince(since, hydrate: false);
           if (generation != _loadGeneration || !mounted) return;
-          clocks = await _clockRepo.listAll();
+          clocks = await _clockRepo.listSince(since);
         } else {
           final results = await Future.wait([
-            _leaveRepo.listAll(),
-            _timeChangeRepo.listAll(),
-            _clockRepo.listAll(),
+            _leaveRepo.listSince(since),
+            _timeChangeRepo.listSince(since),
+            _clockRepo.listSince(since),
           ]);
           leaves = results[0] as List<LeaveRequest>;
           times = results[1] as List<TimeCardChangeRequest>;
@@ -381,8 +400,34 @@ class _SuperAdminRequestsScreenState extends State<SuperAdminRequestsScreen>
     }).toList();
   }
 
+  /// Runs one review action per request; repeat taps are ignored until done.
+  VoidCallback? _action(String key, Future<void> Function()? action) {
+    if (action == null) return null;
+    return () async {
+      if (!_busy.add(key)) return;
+      setState(() {});
+      try {
+        await action();
+      } finally {
+        _busy.remove(key);
+        if (mounted) setState(() {});
+      }
+    };
+  }
+
   Future<void> _updateLeaveStatus(LeaveRequest request, String status) async {
     final reviewer = _reviewer();
+    final start = parseWorkDateString(request.startDate);
+    final end = parseWorkDateString(request.endDate) ?? start;
+    final entriesOnLeave = status == 'approved' && start != null && end != null
+        ? _timeEntryRepo.listForUserPeriod(
+            userId: request.userId,
+            companyId: request.companyId,
+            companyDocumentId: request.companyDocumentId,
+            start: start,
+            end: end,
+          )
+        : null;
     try {
       await _leaveRepo.updateStatus(
         requestId: request.id,
@@ -390,15 +435,28 @@ class _SuperAdminRequestsScreenState extends State<SuperAdminRequestsScreen>
         reviewerId: reviewer.$1,
         reviewerName: reviewer.$2,
       );
+      var message = 'Leave request rejected.';
+      if (status == 'approved') {
+        message = 'Leave request approved.';
+        if (entriesOnLeave != null) {
+          try {
+            final removed = await _timeEntryRepo.removeEntries(
+              await entriesOnLeave,
+            );
+            if (removed > 0) {
+              message += ' Time in and time out on those days removed.';
+            }
+          } catch (_) {
+            message += ' Remove the time in and time out on those days '
+                'from Time Card.';
+          }
+        }
+      }
       if (!mounted) return;
-      SnackBarHelper.showSuccess(
-        context,
-        status == 'approved'
-            ? 'Leave request approved.'
-            : 'Leave request rejected.',
-      );
+      SnackBarHelper.showSuccess(context, message);
       await _load();
     } catch (_) {
+      entriesOnLeave?.ignore();
       if (!mounted) return;
       SnackBarHelper.showError(context, 'Could not update leave request.');
     }
@@ -781,12 +839,13 @@ class _SuperAdminRequestsScreenState extends State<SuperAdminRequestsScreen>
               )
             else if (_error != null)
               _MessageCard(icon: Icons.error_outline, message: _error!)
-            else if (filtered.isEmpty)
+            else if (filtered.isEmpty) ...[
               const _MessageCard(
                 icon: Icons.inbox_outlined,
                 message: 'No requests match the current filters.',
-              )
-            else ...[
+              ),
+              _olderFooter(),
+            ] else ...[
               for (final item in visible)
                 if (item.leave != null)
                   KeyedSubtree(
@@ -796,12 +855,19 @@ class _SuperAdminRequestsScreenState extends State<SuperAdminRequestsScreen>
                     child: _LeaveRequestCard(
                       request: item.leave!,
                       highlighted: _isFocused(item),
-                      onApprove: item.leave!.status.toLowerCase() == 'pending'
-                          ? () => _updateLeaveStatus(item.leave!, 'approved')
-                          : null,
-                      onReject: item.leave!.status.toLowerCase() == 'pending'
-                          ? () => _updateLeaveStatus(item.leave!, 'rejected')
-                          : null,
+                      busy: _busy.contains('leave-${item.leave!.id}'),
+                      onApprove: _action(
+                        'leave-${item.leave!.id}',
+                        item.leave!.status.toLowerCase() == 'pending'
+                            ? () => _updateLeaveStatus(item.leave!, 'approved')
+                            : null,
+                      ),
+                      onReject: _action(
+                        'leave-${item.leave!.id}',
+                        item.leave!.status.toLowerCase() == 'pending'
+                            ? () => _updateLeaveStatus(item.leave!, 'rejected')
+                            : null,
+                      ),
                     ),
                   )
                 else if (item.timeEdit != null)
@@ -812,12 +878,19 @@ class _SuperAdminRequestsScreenState extends State<SuperAdminRequestsScreen>
                     child: _TimeEditRequestCard(
                       request: item.timeEdit!,
                       highlighted: _isFocused(item),
-                      onApprove: item.timeEdit!.isPending
-                          ? () => _approveTimeChange(item.timeEdit!)
-                          : null,
-                      onReject: item.timeEdit!.isPending
-                          ? () => _rejectTimeChange(item.timeEdit!)
-                          : null,
+                      busy: _busy.contains('time-${item.timeEdit!.id}'),
+                      onApprove: _action(
+                        'time-${item.timeEdit!.id}',
+                        item.timeEdit!.isPending
+                            ? () => _approveTimeChange(item.timeEdit!)
+                            : null,
+                      ),
+                      onReject: _action(
+                        'time-${item.timeEdit!.id}',
+                        item.timeEdit!.isPending
+                            ? () => _rejectTimeChange(item.timeEdit!)
+                            : null,
+                      ),
                     ),
                   )
                 else if (item.clock != null)
@@ -832,6 +905,7 @@ class _SuperAdminRequestsScreenState extends State<SuperAdminRequestsScreen>
                         return _ClockRequestCard(
                           request: clock,
                           highlighted: _isFocused(item),
+                          busy: _busy.contains('clock-${clock.id}'),
                           awaitingTimeInApproval:
                               clock.isClockOut &&
                               clock.awaitsReview &&
@@ -844,15 +918,20 @@ class _SuperAdminRequestsScreenState extends State<SuperAdminRequestsScreen>
                           onUnlock: locked
                               ? () => _unlockClockRequests(clock)
                               : null,
-                          onApprove:
-                              clock.awaitsReview &&
-                                  !(clock.isClockOut &&
-                                      _hasPendingClockInForOut(clock))
-                              ? () => _approveClock(clock)
-                              : null,
-                          onReject: clock.awaitsReview
-                              ? () => _rejectClock(clock)
-                              : null,
+                          onApprove: _action(
+                            'clock-${clock.id}',
+                            clock.awaitsReview &&
+                                    !(clock.isClockOut &&
+                                        _hasPendingClockInForOut(clock))
+                                ? () => _approveClock(clock)
+                                : null,
+                          ),
+                          onReject: _action(
+                            'clock-${clock.id}',
+                            clock.awaitsReview
+                                ? () => _rejectClock(clock)
+                                : null,
+                          ),
                         );
                       },
                     ),
@@ -863,12 +942,23 @@ class _SuperAdminRequestsScreenState extends State<SuperAdminRequestsScreen>
                 loadingMore: _pager.loadingMore,
                 onLoadMore: () => _pager.loadMore(filtered.length),
               ),
+              if (!hasMore) _olderFooter(),
             ],
           ],
         ],
       ),
     );
   }
+
+  Widget _olderFooter() => LoadOlderFooter(
+    message:
+        'Showing pending requests and requests from '
+        '${formatWorkDate(_since)} onward.',
+    buttonLabel:
+        'Load older (from ${formatWorkDate(previousCutoffStart(_since))})',
+    loading: _loadingOlder,
+    onLoadOlder: _loadOlder,
+  );
 }
 
 class _UnifiedRequest {
@@ -1006,17 +1096,44 @@ class _StatusChip extends StatelessWidget {
 }
 
 class _RequestActions extends StatelessWidget {
-  const _RequestActions({required this.onApprove, required this.onReject});
+  const _RequestActions({
+    required this.onApprove,
+    required this.onReject,
+    this.busy = false,
+  });
 
   final VoidCallback? onApprove;
   final VoidCallback? onReject;
+  final bool busy;
 
   @override
   Widget build(BuildContext context) {
+    final density = CompactPageStyle.of(context);
+    if (busy) {
+      return Padding(
+        padding: EdgeInsets.only(top: density.cardGap + 2),
+        child: Row(
+          children: [
+            const SizedBox(
+              width: 16,
+              height: 16,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            ),
+            const SizedBox(width: 10),
+            Text(
+              'Saving…',
+              style: TextStyle(
+                fontSize: density.bodySize,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
     if (onApprove == null && onReject == null) {
       return const SizedBox.shrink();
     }
-    final density = CompactPageStyle.of(context);
     return Padding(
       padding: EdgeInsets.only(top: density.cardGap + 2),
       child: Row(
@@ -1077,6 +1194,7 @@ class _ClockRequestCard extends StatelessWidget {
     required this.onApprove,
     required this.onReject,
     this.highlighted = false,
+    this.busy = false,
     this.awaitingTimeInApproval = false,
     this.awaitingPriorDayClockOut = false,
     this.showUnlock = false,
@@ -1087,6 +1205,7 @@ class _ClockRequestCard extends StatelessWidget {
   final VoidCallback? onApprove;
   final VoidCallback? onReject;
   final bool highlighted;
+  final bool busy;
   final bool awaitingTimeInApproval;
   final bool awaitingPriorDayClockOut;
   final bool showUnlock;
@@ -1255,7 +1374,11 @@ class _ClockRequestCard extends StatelessWidget {
               ),
             ),
           ],
-          _RequestActions(onApprove: onApprove, onReject: onReject),
+          _RequestActions(
+            onApprove: onApprove,
+            onReject: onReject,
+            busy: busy,
+          ),
         ],
       ),
     );
@@ -1268,12 +1391,14 @@ class _LeaveRequestCard extends StatelessWidget {
     required this.onApprove,
     required this.onReject,
     this.highlighted = false,
+    this.busy = false,
   });
 
   final LeaveRequest request;
   final VoidCallback? onApprove;
   final VoidCallback? onReject;
   final bool highlighted;
+  final bool busy;
 
   @override
   Widget build(BuildContext context) {
@@ -1389,7 +1514,11 @@ class _LeaveRequestCard extends StatelessWidget {
               style: Theme.of(context).textTheme.bodySmall,
             ),
           ],
-          _RequestActions(onApprove: onApprove, onReject: onReject),
+          _RequestActions(
+            onApprove: onApprove,
+            onReject: onReject,
+            busy: busy,
+          ),
         ],
       ),
     );
@@ -1404,12 +1533,14 @@ class _TimeEditRequestCard extends StatelessWidget {
     required this.onApprove,
     required this.onReject,
     this.highlighted = false,
+    this.busy = false,
   });
 
   final TimeCardChangeRequest request;
   final VoidCallback? onApprove;
   final VoidCallback? onReject;
   final bool highlighted;
+  final bool busy;
 
   @override
   Widget build(BuildContext context) {
@@ -1544,7 +1675,11 @@ class _TimeEditRequestCard extends StatelessWidget {
               ),
             ),
           ],
-          _RequestActions(onApprove: onApprove, onReject: onReject),
+          _RequestActions(
+            onApprove: onApprove,
+            onReject: onReject,
+            busy: busy,
+          ),
         ],
       ),
     );

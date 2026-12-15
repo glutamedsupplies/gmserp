@@ -11,6 +11,10 @@ class CompanyModel {
   final DateTime? createdAt;
   final DateTime? updatedAt;
 
+  /// Secret embedded in the company's time-in QR code; empty until an admin
+  /// opens the QR page for the first time.
+  final String timeInQrToken;
+
   const CompanyModel({
     required this.id,
     this.documentId,
@@ -21,6 +25,7 @@ class CompanyModel {
     required this.createdBy,
     this.createdAt,
     this.updatedAt,
+    this.timeInQrToken = '',
   });
 
   String get companyId => id;
@@ -51,6 +56,7 @@ class CompanyModel {
       createdBy: _stringField(data['createdBy']),
       createdAt: parseFirebaseDate(data['createdAt']),
       updatedAt: parseFirebaseDate(data['updatedAt']),
+      timeInQrToken: _stringField(data['timeInQrToken']),
     );
   }
 

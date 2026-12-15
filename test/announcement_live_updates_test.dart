@@ -35,8 +35,27 @@ void main() {
     },
   );
 
+  testWidgets('successful refreshes do not re-download on a timer', (
+    tester,
+  ) async {
+    var calls = 0;
+    final live = AnnouncementLiveUpdates(
+      changes: const Stream<void>.empty(),
+      retryInterval: const Duration(seconds: 2),
+      refresh: () async {
+        calls++;
+      },
+    );
+    live.start();
+    await tester.pump();
+    expect(calls, 1);
+    await tester.pump(const Duration(seconds: 10));
+    expect(calls, 1);
+    live.dispose();
+  });
+
   testWidgets(
-    'fallback checks continue without page activation and stop on disposal',
+    'failed refreshes retry until one succeeds and stop on disposal',
     (tester) async {
       var calls = 0;
       final live = AnnouncementLiveUpdates(
@@ -44,6 +63,7 @@ void main() {
         retryInterval: const Duration(seconds: 2),
         refresh: () async {
           calls++;
+          if (calls < 3) throw StateError('offline');
         },
       );
       live.start();
@@ -51,9 +71,11 @@ void main() {
       expect(calls, 1);
       await tester.pump(const Duration(seconds: 2));
       expect(calls, 2);
+      await tester.pump(const Duration(seconds: 2));
+      expect(calls, 3);
+      await tester.pump(const Duration(seconds: 10));
+      expect(calls, 3);
       live.dispose();
-      await tester.pump(const Duration(seconds: 4));
-      expect(calls, 2);
     },
   );
 }

@@ -66,6 +66,8 @@
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>GMSERP scans your company's QR code to record time in.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>GMSERP saves time card report images to your photo library.</string>
 	<key>UIBackgroundModes</key>

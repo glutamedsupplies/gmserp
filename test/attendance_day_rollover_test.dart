@@ -10,6 +10,24 @@ class MemoryRtdb implements RtdbService {
   Future<Map<String, Map<String, dynamic>>> getChildren(String path) async =>
       Map.of(rows);
   @override
+  Future<Map<String, Map<String, dynamic>>> queryChildren(
+    String path, {
+    required String orderBy,
+    Object? equalTo,
+    Object? startAt,
+    Object? endAt,
+    int? limitToFirst,
+    int? limitToLast,
+    bool requireIndex = false,
+  }) async => RtdbQuery(
+    orderBy: orderBy,
+    equalTo: equalTo,
+    startAt: startAt,
+    endAt: endAt,
+    limitToFirst: limitToFirst,
+    limitToLast: limitToLast,
+  ).apply(rows);
+  @override
   String newKey(String path) => 'entry${rows.length}';
   @override
   Future<void> set(String path, Map<String, dynamic> data) async {
@@ -25,6 +43,7 @@ void main() {
     'approvals on separate days remain independent in either order',
     () async {
       for (final reverse in [false, true]) {
+        TimeEntryRepository.resetPeriodIndexState();
         final db = MemoryRtdb();
         final repo = TimeEntryRepository(rtdb: db);
         final today = DateTime.now();

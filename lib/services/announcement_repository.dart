@@ -1,5 +1,6 @@
 import '../models/announcement.dart';
 import 'rtdb/rtdb_paths.dart';
+import 'rtdb/rtdb_queries.dart';
 import 'rtdb/rtdb_service.dart';
 
 class AnnouncementRepository {
@@ -52,8 +53,13 @@ class AnnouncementRepository {
     return announcement;
   }
 
-  Future<List<Announcement>> listAll() async {
-    final children = await _rtdb.getChildren(RtdbPaths.announcements);
+  /// Announcements created from [since] onward.
+  Future<List<Announcement>> listSince(DateTime since) async {
+    final children = await queryCreatedSince(
+      _rtdb,
+      RtdbPaths.announcements,
+      since,
+    );
     final items = children.entries
         .map(
           (entry) =>
@@ -67,8 +73,11 @@ class AnnouncementRepository {
     return items;
   }
 
-  Future<List<Announcement>> listForRecipient(String userId) async {
-    final items = await listAll();
+  Future<List<Announcement>> listForRecipient(
+    String userId, {
+    required DateTime since,
+  }) async {
+    final items = await listSince(since);
     return items
         .where((item) => item.recipientIds.contains(userId))
         .toList();

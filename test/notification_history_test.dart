@@ -13,6 +13,14 @@ class _Database implements RtdbService {
   @override
   Stream<DatabaseEvent> onValue(String path) => const Stream.empty();
   @override
+  Stream<DatabaseEvent> onQueryValue(
+    String path, {
+    required String orderBy,
+    Object? equalTo,
+    Object? startAt,
+    int? limitToLast,
+  }) => const Stream.empty();
+  @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 

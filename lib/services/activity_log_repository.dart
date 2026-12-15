@@ -3,6 +3,7 @@ import '../models/activity_log_entry.dart';
 import '../models/announcement.dart';
 import '../models/clock_request.dart';
 import '../models/leave_request.dart';
+import '../models/loaded_periods.dart';
 import '../models/salary_rate_change.dart';
 import '../models/time_card_change_request.dart';
 import '../models/time_card_profile_change.dart';
@@ -36,6 +37,8 @@ class ActivityLogRepository {
   static final DateTime _unknownOccurredAt =
       DateTime.fromMillisecondsSinceEpoch(0);
 
+  static const _personalRecordsPerWeek = 20;
+
   final LeaveRequestRepository _leaveRepository;
   final TimeCardChangeRequestRepository _timeChangeRepository;
   final ClockRequestRepository _clockRepository;
@@ -43,7 +46,8 @@ class ActivityLogRepository {
   final TimeCardProfileChangeRepository _timeCardProfileRepository;
   final AnnouncementRepository _announcementRepository;
 
-  Future<List<ActivityLogEntry>> listResolved() async {
+  /// Everything resolved or recorded from [since] onward (plus pending).
+  Future<List<ActivityLogEntry>> listResolved({required DateTime since}) async {
     late List<LeaveRequest> leaves;
     late List<TimeCardChangeRequest> timeEdits;
     late List<ClockRequest> clocks;
@@ -52,28 +56,28 @@ class ActivityLogRepository {
     late List<Announcement> announcements;
 
     if (preferRtdbPolling) {
-      leaves = await _leaveRepository.listAll();
-      timeEdits = await _timeChangeRepository.listAll(hydrate: false);
-      clocks = await _safeList(_clockRepository.listAll, const <ClockRequest>[]);
+      leaves = await _leaveRepository.listSince(since);
+      timeEdits = await _timeChangeRepository.listSince(since, hydrate: false);
+      clocks = await _safeList(() => _clockRepository.listSince(since), const <ClockRequest>[]);
       salaryChanges =
-          await _safeList(_salaryRateRepository.listAll, const <SalaryRateChange>[]);
+          await _safeList(() => _salaryRateRepository.listSince(since), const <SalaryRateChange>[]);
       profileChanges = await _safeList(
-        _timeCardProfileRepository.listAll,
+        () => _timeCardProfileRepository.listSince(since),
         const <TimeCardProfileChange>[],
       );
       announcements =
-          await _safeList(_announcementRepository.listAll, const <Announcement>[]);
+          await _safeList(() => _announcementRepository.listSince(since), const <Announcement>[]);
     } else {
       final results = await Future.wait([
-        _leaveRepository.listAll(),
-        _timeChangeRepository.listAll(),
-        _safeList(_clockRepository.listAll, const <ClockRequest>[]),
-        _safeList(_salaryRateRepository.listAll, const <SalaryRateChange>[]),
+        _leaveRepository.listSince(since),
+        _timeChangeRepository.listSince(since),
+        _safeList(() => _clockRepository.listSince(since), const <ClockRequest>[]),
+        _safeList(() => _salaryRateRepository.listSince(since), const <SalaryRateChange>[]),
         _safeList(
-          _timeCardProfileRepository.listAll,
+          () => _timeCardProfileRepository.listSince(since),
           const <TimeCardProfileChange>[],
         ),
-        _safeList(_announcementRepository.listAll, const <Announcement>[]),
+        _safeList(() => _announcementRepository.listSince(since), const <Announcement>[]),
       ]);
       leaves = results[0] as List<LeaveRequest>;
       timeEdits = results[1] as List<TimeCardChangeRequest>;
@@ -103,6 +107,7 @@ class ActivityLogRepository {
   /// plus salary / announcement updates addressed to that user.
   Future<List<ActivityLogEntry>> listResolvedForUser(
     String userId, {
+    required DateTime since,
     String? companyId,
     String? companyDocumentId,
   }) async {
@@ -114,63 +119,70 @@ class ActivityLogRepository {
     late List<TimeCardProfileChange> profileChanges;
     late List<Announcement> announcements;
 
+    // Per-user lists cannot also filter by date on the server, so only the
+    // newest records are downloaded: plenty for the weeks being shown.
+    final weeks = (DateTime.now().difference(since).inDays / activityWindowDays)
+        .ceil()
+        .clamp(1, 52);
+    final limit = weeks * _personalRecordsPerWeek;
+
     if (preferRtdbPolling) {
       leaves = await _safeList(
-        () => _leaveRepository.listByUserId(userId),
+        () => _leaveRepository.listByUserId(userId, limit: limit),
         const <LeaveRequest>[],
       );
       asRequester = await _safeList(
-        () => _timeChangeRepository.listByRequester(userId),
+        () => _timeChangeRepository.listByRequester(userId, limit: limit),
         const <TimeCardChangeRequest>[],
       );
       asEmployee = await _safeList(
-        () => _timeChangeRepository.listByEmployeeId(userId),
+        () => _timeChangeRepository.listByEmployeeId(userId, limit: limit),
         const <TimeCardChangeRequest>[],
       );
       clocks = await _safeList(
-        () => _clockRepository.listForUser(userId),
+        () => _clockRepository.listForUser(userId, limit: limit),
         const <ClockRequest>[],
       );
       salaryChanges = await _safeList(
-        () => _salaryRateRepository.listForRecipient(userId),
+        () => _salaryRateRepository.listForRecipient(userId, since: since),
         const <SalaryRateChange>[],
       );
       profileChanges = await _safeList(
-        () => _timeCardProfileRepository.listForRecipient(userId),
+        () => _timeCardProfileRepository.listForRecipient(userId, since: since),
         const <TimeCardProfileChange>[],
       );
       announcements = await _safeList(
-        () => _announcementRepository.listForRecipient(userId),
+        () => _announcementRepository.listForRecipient(userId, since: since),
         const <Announcement>[],
       );
     } else {
       final results = await Future.wait([
         _safeList(
-          () => _leaveRepository.listByUserId(userId),
+          () => _leaveRepository.listByUserId(userId, limit: limit),
           const <LeaveRequest>[],
         ),
         _safeList(
-          () => _timeChangeRepository.listByRequester(userId),
+          () => _timeChangeRepository.listByRequester(userId, limit: limit),
           const <TimeCardChangeRequest>[],
         ),
         _safeList(
-          () => _timeChangeRepository.listByEmployeeId(userId),
+          () => _timeChangeRepository.listByEmployeeId(userId, limit: limit),
           const <TimeCardChangeRequest>[],
         ),
         _safeList(
-          () => _clockRepository.listForUser(userId),
+          () => _clockRepository.listForUser(userId, limit: limit),
           const <ClockRequest>[],
         ),
         _safeList(
-          () => _salaryRateRepository.listForRecipient(userId),
+          () => _salaryRateRepository.listForRecipient(userId, since: since),
           const <SalaryRateChange>[],
         ),
         _safeList(
-          () => _timeCardProfileRepository.listForRecipient(userId),
+          () => _timeCardProfileRepository.listForRecipient(userId, since: since),
           const <TimeCardProfileChange>[],
         ),
         _safeList(
-          () => _announcementRepository.listForRecipient(userId),
+          () => _announcementRepository.listForRecipient(userId, since: since),
           const <Announcement>[],
         ),
       ]);
@@ -211,7 +223,9 @@ class ActivityLogRepository {
       addTime(change);
     }
 
-    logs.sort((a, b) => b.occurredAt.compareTo(a.occurredAt));
+    logs
+      ..removeWhere((entry) => entry.occurredAt.isBefore(since))
+      ..sort((a, b) => b.occurredAt.compareTo(a.occurredAt));
     if (companyId == null && companyDocumentId == null) return logs;
     return logs
         .where(

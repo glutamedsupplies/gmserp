@@ -16,6 +16,7 @@ class AppRoutes {
       '/employee/time-card/request-leave';
   static const String employeeRequests = '/employee/requests';
   static const String timeCardCalendar = '/time-card/calendar';
+  static const String timeInQr = '/time-card/time-in-qr';
   static const String notifications = '/notifications';
   static const String adminDashboard = '/admin';
   static const String adminSubmittedRequests =

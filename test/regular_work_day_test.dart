@@ -27,6 +27,34 @@ void main() {
     endDate: '2026-08-30',
     status: 'approved',
   );
+  const unpaidLeave = EmployeeDayScheduleOverride(
+    id: 'unpaid-leave',
+    userId: 'u',
+    companyId: 'c',
+    companyDocumentId: 'c',
+    workDate: '2026-08-26',
+    isDayOff: false,
+    isUnpaidLeave: true,
+  );
+  const pioneeringLeave = EmployeeDayScheduleOverride(
+    id: 'pioneering-leave',
+    userId: 'u',
+    companyId: 'c',
+    companyDocumentId: 'c',
+    workDate: '2026-08-26',
+    isDayOff: false,
+    isPioneeringLeave: true,
+  );
+  const emergencyLeave = EmployeeDayScheduleOverride(
+    id: 'emergency-leave',
+    userId: 'u',
+    companyId: 'c',
+    companyDocumentId: 'c',
+    workDate: '2026-08-27',
+    isDayOff: false,
+    isEmergencyLeave: true,
+    note: 'Emergency',
+  );
   final date = DateTime(2026, 8, 29, 9);
 
   test(
@@ -115,4 +143,107 @@ void main() {
       );
     },
   );
+
+  test('manual unpaid leave appears as leave and blocks clock-in', () {
+    final workDate = DateTime(2026, 8, 26, 9);
+    expect(
+      resolveAttendanceStatus(
+        date: workDate,
+        now: DateTime(2026, 8, 27),
+        entries: [],
+        schedule: TimeCardSchedule.defaults,
+        leaves: const [],
+        dayOverrides: [unpaidLeave],
+        employeeId: 'u',
+      ),
+      AttendanceStatus.onLeave,
+    );
+    expect(
+      clockInBlockReasonFor(
+        at: workDate,
+        dayOverrides: [unpaidLeave],
+        employeeId: 'u',
+      ),
+      ClockInBlockReason.onLeave,
+    );
+    expect(
+      totalApprovedLeaveDaysForUser(
+        leaves: const [],
+        userId: 'u',
+        dayOverrides: [unpaidLeave],
+      ),
+      1,
+    );
+  });
+
+  test('unpaid leave flag survives storage and old records default off', () {
+    expect(
+      EmployeeDayScheduleOverride.fromFirestore(
+        id: unpaidLeave.id,
+        data: unpaidLeave.toFirestore(),
+      ).isUnpaidLeave,
+      isTrue,
+    );
+    expect(
+      EmployeeDayScheduleOverride.fromFirestore(
+        id: 'old',
+        data: {'isDayOff': false},
+      ).isUnpaidLeave,
+      isFalse,
+    );
+  });
+
+  test('emergency leave is included in leave-day totals', () {
+    expect(
+      totalApprovedLeaveDaysForUser(
+        leaves: const [],
+        userId: 'u',
+        dayOverrides: [emergencyLeave],
+      ),
+      1,
+    );
+  });
+
+  test('Pioneering Leave is a paid leave day and blocks clock-in', () {
+    final workDate = DateTime(2026, 8, 26, 9);
+    expect(
+      resolveAttendanceStatus(
+        date: workDate,
+        now: DateTime(2026, 8, 27),
+        entries: [],
+        schedule: TimeCardSchedule.defaults,
+        leaves: const [],
+        dayOverrides: [pioneeringLeave],
+        employeeId: 'u',
+      ),
+      AttendanceStatus.pioneeringLeave,
+    );
+    expect(
+      clockInBlockReasonFor(
+        at: workDate,
+        dayOverrides: [pioneeringLeave],
+        employeeId: 'u',
+      ),
+      ClockInBlockReason.onLeave,
+    );
+    expect(
+      totalApprovedLeaveDaysForUser(
+        leaves: const [],
+        userId: 'u',
+        dayOverrides: [pioneeringLeave],
+      ),
+      1,
+    );
+    expect(
+      EmployeeDayScheduleOverride.fromFirestore(
+        id: pioneeringLeave.id,
+        data: pioneeringLeave.toFirestore(),
+      ).isPioneeringLeave,
+      isTrue,
+    );
+    expect(
+      AttendanceStatus.fromLabel('Pioneering Leave'),
+      AttendanceStatus.pioneeringLeave,
+    );
+  });
 }

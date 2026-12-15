@@ -4,8 +4,7 @@ import 'package:flutter/widgets.dart';
 import 'package:provider/provider.dart';
 
 import '../../providers/auth_provider.dart';
-import '../../services/rtdb/rtdb_service.dart';
-import 'rtdb_platform.dart';
+import '../../services/rtdb/rtdb_change_feed.dart';
 import 'realtime_refresh.dart';
 export 'realtime_refresh.dart' show isRealtimeRefresh;
 
@@ -14,13 +13,12 @@ export 'realtime_refresh.dart' show isRealtimeRefresh;
 mixin RealtimePage<T extends StatefulWidget> on State<T> {
   List<String> get realtimePaths;
   Future<void> refreshRealtimeData();
-  Duration? get desktopRefreshInterval => null;
   @protected
-  Stream<void> get realtimeChanges => RtdbService().watchChanges(realtimePaths);
+  Stream<void> get realtimeChanges =>
+      RtdbChangeFeed.instance.watch(realtimePaths);
 
   StreamSubscription<void>? _changes;
   Timer? _debounce;
-  Timer? _poll;
   late final AppLifecycleListener _lifecycle;
   bool _visible = false;
   bool _running = false;
@@ -57,34 +55,21 @@ mixin RealtimePage<T extends StatefulWidget> on State<T> {
     if (visible && id != null) _connect();
   }
 
+  /// Also refreshes once on (re)connect to catch changes made while hidden;
+  /// unchanged collections are then served from the read cache.
   void _connect() {
-    if (_background ||
-        !_visible ||
-        _userId == null ||
-        _changes != null ||
-        _poll != null) {
+    if (_background || !_visible || _userId == null || _changes != null) {
       return;
     }
-    if (preferRtdbPolling) {
-      final interval = desktopRefreshInterval;
-      if (interval == null) return;
-      _poll = Timer.periodic(interval, (_) {
-        _dirty = true;
-        unawaited(_refresh());
-      });
-      _dirty = true;
-      _debounce = Timer(Duration.zero, () {
-        _debounce = null;
-        unawaited(_refresh());
-      });
-      return;
-    }
-    _changes = realtimeChanges.listen((_) {
-      _dirty = true;
-      _debounce ??= Timer(const Duration(milliseconds: 250), () {
-        _debounce = null;
-        unawaited(_refresh());
-      });
+    _changes = realtimeChanges.listen((_) => _schedule());
+    _schedule();
+  }
+
+  void _schedule() {
+    _dirty = true;
+    _debounce ??= Timer(const Duration(milliseconds: 250), () {
+      _debounce = null;
+      unawaited(_refresh());
     });
   }
 
@@ -100,24 +85,16 @@ mixin RealtimePage<T extends StatefulWidget> on State<T> {
     _running = true;
     _dirty = false;
     try {
-      RtdbService.clearReadCache();
       await runRealtimeRefresh(refreshRealtimeData);
     } catch (error, stack) {
       debugPrint('Realtime page refresh failed: $error\n$stack');
     } finally {
       _running = false;
-      if (mounted && _dirty && _visible) {
-        _debounce ??= Timer(const Duration(milliseconds: 250), () {
-          _debounce = null;
-          unawaited(_refresh());
-        });
-      }
+      if (mounted && _dirty && _visible) _schedule();
     }
   }
 
   void _disconnect() {
-    _poll?.cancel();
-    _poll = null;
     unawaited(_changes?.cancel());
     _changes = null;
     _debounce?.cancel();

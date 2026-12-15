@@ -10,6 +10,9 @@ class AnnouncementLiveUpdates {
 
   final Stream<void> changes;
   final Future<void> Function() refresh;
+
+  /// Delay before retrying a failed refresh. Successful refreshes wait for the
+  /// next change event instead of re-downloading on a timer.
   final Duration retryInterval;
   StreamSubscription<void>? _subscription;
   Timer? _retry;
@@ -23,7 +26,6 @@ class AnnouncementLiveUpdates {
       (_) => requestRefresh(),
       onError: (Object _) => requestRefresh(),
     );
-    _retry = Timer.periodic(retryInterval, (_) => requestRefresh());
     requestRefresh();
   }
 
@@ -32,13 +34,15 @@ class AnnouncementLiveUpdates {
     _dirty = true;
     if (_running) return;
     _running = true;
+    _retry?.cancel();
+    _retry = null;
     try {
       while (_dirty && !_closed) {
         _dirty = false;
         try {
           await refresh();
         } catch (_) {
-          /* Retry on the next event/timer. */
+          if (!_closed) _retry ??= Timer(retryInterval, requestRefresh);
         }
       }
     } finally {

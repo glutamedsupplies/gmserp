@@ -35,9 +35,6 @@ class _SuperAdminTimeCardSettingsScreenState
   List<String> get realtimePaths => const ['companies', 'users'];
 
   @override
-  Duration? get desktopRefreshInterval => const Duration(seconds: 5);
-
-  @override
   Future<void> refreshRealtimeData() async {
     final companies = context.read<CompanyProvider>();
     await companies.loadCompanies();
@@ -47,8 +44,8 @@ class _SuperAdminTimeCardSettingsScreenState
       _isSuperAdmin(context.read<AuthProvider>().user?.role),
     );
     if (company != null) {
-      await companies.loadUsers();
       await companies.loadStaff(company.id);
+      await companies.loadStaffUsers();
     }
   }
 
@@ -100,8 +97,8 @@ class _SuperAdminTimeCardSettingsScreenState
 
     final company = companies.selectedCompany;
     if (company != null) {
-      companies.loadUsers();
       await companies.loadStaff(company.id);
+      companies.loadStaffUsers();
     }
   }
 
@@ -118,8 +115,8 @@ class _SuperAdminTimeCardSettingsScreenState
       if (!isRealtimeRefresh) _pager.reset();
     });
     final companies = context.read<CompanyProvider>();
-    companies.loadUsers();
     await companies.loadStaff(companyId);
+    companies.loadStaffUsers();
   }
 
   CompanyModel? _activeCompany(CompanyProvider companies, bool isSuperAdmin) {

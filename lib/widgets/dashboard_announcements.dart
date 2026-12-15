@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 import '../core/utils/firebase_data.dart';
 import '../core/utils/realtime_page.dart';
 import '../models/announcement.dart';
+import '../models/loaded_periods.dart';
 import '../models/time_entry.dart';
 import '../providers/auth_provider.dart';
 import '../providers/company_provider.dart';
@@ -28,8 +29,6 @@ class _DashboardAnnouncementsState extends State<DashboardAnnouncements>
 
   @override
   List<String> get realtimePaths => const ['announcements'];
-  @override
-  Duration? get desktopRefreshInterval => const Duration(seconds: 15);
 
   @override
   void didChangeDependencies() {
@@ -62,7 +61,10 @@ class _DashboardAnnouncementsState extends State<DashboardAnnouncements>
     final company = context.read<CompanyProvider>().selectedCompany;
     if (user == null || company == null) return;
     try {
-      final items = await _repository.listForRecipient(user.id);
+      final items = await _repository.listForRecipient(
+        user.id,
+        since: recentFeedStart(DateTime.now()),
+      );
       if (!mounted || generation != _generation) return;
       setState(() {
         _loading = false;

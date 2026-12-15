@@ -6,9 +6,11 @@ import 'package:provider/provider.dart';
 import '../../core/constants/app_routes.dart';
 import '../../core/navigation/notification_sync.dart';
 import '../../core/utils/active_page_load.dart';
+import '../../core/utils/realtime_refresh.dart';
 import '../../core/utils/rtdb_platform.dart';
 import '../../core/theme/app_colors.dart';
 import '../../models/activity_log_entry.dart';
+import '../../models/loaded_periods.dart';
 import '../../models/time_entry.dart';
 import '../../models/user_role.dart';
 import '../../providers/auth_provider.dart';
@@ -20,6 +22,7 @@ import '../../widgets/app_loading_card.dart';
 import '../../widgets/compact_page.dart';
 import '../../widgets/dashboard_scaffold.dart';
 import '../../widgets/lazy_list_pager.dart';
+import '../../widgets/load_older_prompt.dart';
 
 
 class NotificationsScreen extends StatefulWidget {
@@ -64,6 +67,31 @@ class _NotificationsScreenState extends State<NotificationsScreen>
 
   static const _allCompanies = 'All';
   int _loadGeneration = 0;
+
+  /// Oldest salary, schedule, announcement and request record downloaded.
+  DateTime _since = activityFeedStart(DateTime.now());
+  bool _loadingOlder = false;
+
+  Future<void> _loadOlder() async {
+    if (_loadingOlder) return;
+    setState(() {
+      _loadingOlder = true;
+      _since = previousActivityStart(_since);
+    });
+    try {
+      await runRealtimeRefresh(_load);
+    } finally {
+      if (mounted) setState(() => _loadingOlder = false);
+    }
+  }
+
+  Widget _olderFooter() => LoadOlderFooter(
+    message: 'Showing activity from ${formatWorkDate(_since)} onward.',
+    buttonLabel:
+        'Load older (from ${formatWorkDate(previousActivityStart(_since))})',
+    loading: _loadingOlder,
+    onLoadOlder: _loadOlder,
+  );
 
   bool get _isSuperAdmin =>
       context.read<AuthProvider>().user?.role == UserRole.superAdmin;
@@ -156,9 +184,9 @@ class _NotificationsScreenState extends State<NotificationsScreen>
       if (_auditMode) {
         if (preferRtdbPolling) {
           items = await RtdbDesktopLimiter.runHeavy(() async {
-            final audit = await _repo.listResolved();
+            final audit = await _repo.listResolved(since: _since);
             if (generation != _loadGeneration || !mounted) return null;
-            personalEntries = await _repo.listResolvedForUser(user.id);
+            personalEntries = await _repo.listResolvedForUser(user.id, since: _since);
             if (generation != _loadGeneration || !mounted) return null;
             final byId = <String, ActivityLogEntry>{};
             for (final entry in audit) {
@@ -172,8 +200,8 @@ class _NotificationsScreenState extends State<NotificationsScreen>
           });
         } else {
           final results = await Future.wait([
-            _repo.listResolved(),
-            _repo.listResolvedForUser(user.id),
+            _repo.listResolved(since: _since),
+            _repo.listResolvedForUser(user.id, since: _since),
           ]);
           final audit = results[0];
           personalEntries = results[1];
@@ -191,6 +219,7 @@ class _NotificationsScreenState extends State<NotificationsScreen>
         final company = companies.selectedCompany;
         personalEntries = await _repo.listResolvedForUser(
           user.id,
+          since: _since,
           companyId: needsCompany ? company?.id : null,
           companyDocumentId: needsCompany ? company?.firestoreId : null,
         );
@@ -501,7 +530,7 @@ class _NotificationsScreenState extends State<NotificationsScreen>
                   )
                 else if (_error != null)
                   _EmptyCard(icon: Icons.error_outline, message: _error!)
-                else if (filtered.isEmpty)
+                else if (filtered.isEmpty) ...[
                   _EmptyCard(
                     icon: auditMode
                         ? Icons.history_rounded
@@ -510,6 +539,8 @@ class _NotificationsScreenState extends State<NotificationsScreen>
                         ? 'No activity matches the current filters.'
                         : 'No approved or declined requests yet.',
                   ),
+                  _olderFooter(),
+                ],
               ]),
             ),
           ),
@@ -520,6 +551,7 @@ class _NotificationsScreenState extends State<NotificationsScreen>
                 delegate: SliverChildBuilderDelegate(
                   (context, index) {
                     if (index >= visible.length) {
+                      if (!hasMore) return _olderFooter();
                       return LazyListFooter(
                         hasMore: hasMore,
                         remaining: filtered.length - visible.length,
@@ -533,7 +565,7 @@ class _NotificationsScreenState extends State<NotificationsScreen>
                       isNew: outcomes.isTrackedUnseen(visible[index].id),
                     );
                   },
-                  childCount: visible.length + (hasMore ? 1 : 0),
+                  childCount: visible.length + 1,
                   addAutomaticKeepAlives: false,
                   addRepaintBoundaries: true,
                 ),

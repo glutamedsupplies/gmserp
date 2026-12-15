@@ -4,6 +4,7 @@ import '../models/leave_request.dart';
 import '../models/time_entry.dart';
 import '../models/user_model.dart';
 import 'rtdb/rtdb_paths.dart';
+import 'rtdb/rtdb_queries.dart';
 import 'rtdb/rtdb_service.dart';
 
 class LeaveRequestRepository {
@@ -16,8 +17,18 @@ class LeaveRequestRepository {
   String _requestPath(String requestId) =>
       '${RtdbPaths.leaveRequests}/$requestId';
 
-  Future<List<LeaveRequest>> _loadAll() async {
-    final children = await _rtdb.getChildren(RtdbPaths.leaveRequests);
+  Future<List<LeaveRequest>> _loadForUser(String userId, {int? limit}) async {
+    return _parse(
+      await queryUserChildren(
+        _rtdb,
+        RtdbPaths.leaveRequests,
+        userId: userId,
+        limitToLast: limit,
+      ),
+    );
+  }
+
+  List<LeaveRequest> _parse(Map<String, Map<String, dynamic>> children) {
     return children.entries
         .map(
           (entry) =>
@@ -30,21 +41,20 @@ class LeaveRequestRepository {
     required String userId,
     required String companyId,
   }) async {
-    final leaves = (await _loadAll())
-        .where(
-          (leave) => leave.userId == userId && leave.companyId == companyId,
-        )
+    final leaves = (await _loadForUser(userId))
+        .where((leave) => leave.companyId == companyId)
         .toList();
     leaves.sort((a, b) => b.startDate.compareTo(a.startDate));
     return leaves;
   }
 
-  Future<List<LeaveRequest>> listByUserId(String userId) async {
-    final leaves =
-        (await _loadAll()).where((leave) => leave.userId == userId).toList();
+  /// The user's leave requests, or only the newest [limit].
+  Future<List<LeaveRequest>> listByUserId(String userId, {int? limit}) async {
+    final leaves = await _loadForUser(userId, limit: limit);
     leaves.sort((a, b) {
-      final byUpdated = (b.updatedAt ?? b.createdAt ?? DateTime(0))
-          .compareTo(a.updatedAt ?? a.createdAt ?? DateTime(0));
+      final byUpdated = (b.updatedAt ?? b.createdAt ?? DateTime(0)).compareTo(
+        a.updatedAt ?? a.createdAt ?? DateTime(0),
+      );
       if (byUpdated != 0) return byUpdated;
       return b.startDate.compareTo(a.startDate);
     });
@@ -62,10 +72,11 @@ class LeaveRequestRepository {
     final start = formatWorkDate(startDate);
     final end = formatWorkDate(endDate);
 
-    for (final leave in await _loadAll()) {
-      if (leave.userId != userId || !leave.isActiveLeave) continue;
+    for (final leave in await _loadForUser(userId)) {
+      if (!leave.isActiveLeave) continue;
 
-      final matchesCompany = leave.companyId == companyId ||
+      final matchesCompany =
+          leave.companyId == companyId ||
           leave.companyDocumentId == companyId ||
           (docId.isNotEmpty &&
               (leave.companyId == docId || leave.companyDocumentId == docId));
@@ -83,22 +94,25 @@ class LeaveRequestRepository {
     String companyId, {
     String? companyDocumentId,
   }) async {
-    final leaves = (await _loadAll())
-        .where(
-          (leave) => matchesCompanyRef(
-            storedCompanyId: leave.companyId,
-            storedDocumentId: leave.companyDocumentId,
-            companyId: companyId,
-            companyDocumentId: companyDocumentId,
-          ),
-        )
-        .toList();
+    final leaves = _parse(
+      await queryCompanyChildren(
+        _rtdb,
+        RtdbPaths.leaveRequests,
+        companyId: companyId,
+        companyDocumentId: companyDocumentId,
+      ),
+    );
     leaves.sort((a, b) => b.startDate.compareTo(a.startDate));
     return leaves;
   }
 
-  Future<List<LeaveRequest>> listAll() async {
-    final leaves = await _loadAll();
+  /// Requests created from [since] onward plus every pending one.
+  Future<List<LeaveRequest>> listSince(DateTime since) async {
+    final results = await Future.wait([
+      queryCreatedSince(_rtdb, RtdbPaths.leaveRequests, since),
+      queryPending(_rtdb, RtdbPaths.leaveRequests),
+    ]);
+    final leaves = _parse({for (final result in results) ...result});
     leaves.sort((a, b) {
       final byCreated = (b.createdAt ?? DateTime.fromMillisecondsSinceEpoch(0))
           .compareTo(a.createdAt ?? DateTime.fromMillisecondsSinceEpoch(0));

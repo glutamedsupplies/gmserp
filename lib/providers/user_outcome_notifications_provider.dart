@@ -8,14 +8,17 @@ import '../core/utils/rtdb_platform.dart';
 import '../models/activity_log_entry.dart';
 import '../models/announcement.dart';
 import '../models/company_model.dart';
+import '../models/loaded_periods.dart';
 import '../models/salary_rate_change.dart';
 import '../models/time_card_profile_change.dart';
 import '../models/user_model.dart';
 import '../models/user_role.dart';
 import '../services/notification_seen_store.dart';
 import '../services/notification_service.dart';
+import '../services/rtdb/rtdb_change_feed.dart';
 import '../services/rtdb/rtdb_desktop_limiter.dart';
 import '../services/rtdb/rtdb_paths.dart';
+import '../services/rtdb/rtdb_queries.dart';
 import '../services/rtdb/rtdb_service.dart';
 
 class _OutcomeItem {
@@ -47,6 +50,10 @@ class UserOutcomeNotificationsProvider extends ChangeNotifier {
   final NotificationService _notifications;
   final NotificationSeenStore _seenStore;
 
+  /// Newest leave, time-change and clock requests of the user that are
+  /// synced for outcome alerts; older ones were alerted long ago.
+  static const _ownRecordsLimit = 40;
+
   StreamSubscription<DatabaseEvent>? _leaveSub;
   StreamSubscription<DatabaseEvent>? _requesterSub;
   StreamSubscription<DatabaseEvent>? _employeeSub;
@@ -54,8 +61,10 @@ class UserOutcomeNotificationsProvider extends ChangeNotifier {
   StreamSubscription<DatabaseEvent>? _profileSub;
   StreamSubscription<DatabaseEvent>? _clockSub;
   StreamSubscription<DatabaseEvent>? _announceSub;
+  StreamSubscription<void>? _feedSub;
   Timer? _pollTimer;
   bool _polling = false;
+  bool _pollAgain = false;
 
   String? _userId;
   String? _activeCompanyId;
@@ -172,17 +181,34 @@ class UserOutcomeNotificationsProvider extends ChangeNotifier {
     unawaited(_notifications.requestPermission());
 
     if (preferRtdbPolling) {
-      Future.delayed(const Duration(seconds: 3), () {
+      _pollTimer = Timer(const Duration(seconds: 3), () {
+        _pollTimer = null;
         if (!_listening || _userId != userId || _session != session) return;
         unawaited(_pollOnce(userId));
-        _pollTimer = Timer.periodic(const Duration(seconds: 12), (_) {
-          unawaited(_pollOnce(userId));
-        });
+        _feedSub = RtdbChangeFeed.instance.watch(const [
+          RtdbPaths.leaveRequests,
+          RtdbPaths.timeCardChangeRequests,
+          RtdbPaths.clockRequests,
+          RtdbPaths.salaryRateChanges,
+          RtdbPaths.timeCardProfileChanges,
+          RtdbPaths.announcements,
+        ]).listen((_) => unawaited(_pollOnce(userId)));
       });
       return;
     }
 
-    _leaveSub = _rtdb.onValue(RtdbPaths.leaveRequests).listen(
+    Stream<DatabaseEvent> mine(String path, [String field = 'userId']) =>
+        _rtdb.onQueryValue(
+          path,
+          orderBy: field,
+          equalTo: userId,
+          limitToLast: _ownRecordsLimit,
+        );
+    final since = writeFirebaseDate(activityFeedStart(DateTime.now()));
+    Stream<DatabaseEvent> recent(String path) =>
+        _rtdb.onQueryValue(path, orderBy: 'createdAt', startAt: since);
+
+    _leaveSub = mine(RtdbPaths.leaveRequests).listen(
       (event) {
         if (!_listening || _userId != userId || _session != session) return;
         final children = RtdbService.snapshotChildren(event.snapshot);
@@ -203,7 +229,7 @@ class UserOutcomeNotificationsProvider extends ChangeNotifier {
       },
     );
 
-    _requesterSub = _rtdb.onValue(RtdbPaths.timeCardChangeRequests).listen(
+    _requesterSub = mine(RtdbPaths.timeCardChangeRequests, 'requesterId').listen(
       (event) {
         if (!_listening || _userId != userId || _session != session) return;
         final children = RtdbService.snapshotChildren(event.snapshot);
@@ -224,7 +250,7 @@ class UserOutcomeNotificationsProvider extends ChangeNotifier {
       },
     );
 
-    _employeeSub = _rtdb.onValue(RtdbPaths.timeCardChangeRequests).listen(
+    _employeeSub = mine(RtdbPaths.timeCardChangeRequests, 'employeeId').listen(
       (event) {
         if (!_listening || _userId != userId || _session != session) return;
         final children = RtdbService.snapshotChildren(event.snapshot);
@@ -245,7 +271,7 @@ class UserOutcomeNotificationsProvider extends ChangeNotifier {
       },
     );
 
-    _clockSub = _rtdb.onValue(RtdbPaths.clockRequests).listen(
+    _clockSub = mine(RtdbPaths.clockRequests).listen(
       (event) {
         if (!_listening || _userId != userId || _session != session) return;
         final children = RtdbService.snapshotChildren(event.snapshot);
@@ -266,7 +292,7 @@ class UserOutcomeNotificationsProvider extends ChangeNotifier {
       },
     );
 
-    _salarySub = _rtdb.onValue(RtdbPaths.salaryRateChanges).listen(
+    _salarySub = recent(RtdbPaths.salaryRateChanges).listen(
       (event) {
         if (!_listening || _userId != userId || _session != session) return;
         final children = RtdbService.snapshotChildren(event.snapshot);
@@ -288,7 +314,7 @@ class UserOutcomeNotificationsProvider extends ChangeNotifier {
       },
     );
 
-    _profileSub = _rtdb.onValue(RtdbPaths.timeCardProfileChanges).listen(
+    _profileSub = recent(RtdbPaths.timeCardProfileChanges).listen(
       (event) {
         if (!_listening || _userId != userId || _session != session) return;
         final children = RtdbService.snapshotChildren(event.snapshot);
@@ -310,7 +336,7 @@ class UserOutcomeNotificationsProvider extends ChangeNotifier {
       },
     );
 
-    _announceSub = _rtdb.onValue(RtdbPaths.announcements).listen(
+    _announceSub = recent(RtdbPaths.announcements).listen(
       (event) {
         if (!_listening || _userId != userId || _session != session) return;
         final children = RtdbService.snapshotChildren(event.snapshot);
@@ -334,18 +360,29 @@ class UserOutcomeNotificationsProvider extends ChangeNotifier {
   }
 
   Future<void> _pollOnce(String userId) async {
-    if (!_listening ||
-        _userId != userId ||
-        _polling ||
-        RtdbDesktopLimiter.isHeavyLoading) {
+    if (!_listening || _userId != userId) return;
+    if (_polling || RtdbDesktopLimiter.isHeavyLoading) {
+      _pollAgain = true;
+      if (!_polling) {
+        _pollTimer ??= Timer(const Duration(seconds: 2), () {
+          _pollTimer = null;
+          unawaited(_pollOnce(userId));
+        });
+      }
       return;
     }
+    _pollAgain = false;
     final session = _session;
     _polling = true;
     try {
       final skipInboxPaths = preferRtdbPolling && _superAdminMode;
       if (!skipInboxPaths) {
-        final leaves = await _rtdb.getChildren(RtdbPaths.leaveRequests);
+        final leaves = await queryUserChildren(
+          _rtdb,
+          RtdbPaths.leaveRequests,
+          userId: userId,
+          limitToLast: _ownRecordsLimit,
+        );
       if (!_listening || _userId != userId || _session != session) return;
         final leaveFiltered = <String, Map<String, dynamic>>{};
         for (final entry in leaves.entries) {
@@ -357,8 +394,22 @@ class UserOutcomeNotificationsProvider extends ChangeNotifier {
           ..clear()
           ..addAll(_parseLeaveOutcomes(leaveFiltered));
 
-        final timeChanges =
-            await _rtdb.getChildren(RtdbPaths.timeCardChangeRequests);
+        final timeChanges = {
+          ...await queryUserChildren(
+            _rtdb,
+            RtdbPaths.timeCardChangeRequests,
+            userId: userId,
+            userField: 'requesterId',
+            limitToLast: _ownRecordsLimit,
+          ),
+          ...await queryUserChildren(
+            _rtdb,
+            RtdbPaths.timeCardChangeRequests,
+            userId: userId,
+            userField: 'employeeId',
+            limitToLast: _ownRecordsLimit,
+          ),
+        };
       if (!_listening || _userId != userId || _session != session) return;
         final asRequester = <String, Map<String, dynamic>>{};
         final asEmployee = <String, Map<String, dynamic>>{};
@@ -377,7 +428,12 @@ class UserOutcomeNotificationsProvider extends ChangeNotifier {
           ..clear()
           ..addAll(_parseTimeOutcomes(asEmployee, asRequester: false));
 
-        final clocks = await _rtdb.getChildren(RtdbPaths.clockRequests);
+        final clocks = await queryUserChildren(
+          _rtdb,
+          RtdbPaths.clockRequests,
+          userId: userId,
+          limitToLast: _ownRecordsLimit,
+        );
       if (!_listening || _userId != userId || _session != session) return;
         final clockFiltered = <String, Map<String, dynamic>>{};
         for (final entry in clocks.entries) {
@@ -392,7 +448,12 @@ class UserOutcomeNotificationsProvider extends ChangeNotifier {
       // Personal leave/time/clock on desktop Super Admin are synced when the
       // Activity page loads; do not clear them here or the badge orphan counts.
 
-      final salary = await _rtdb.getChildren(RtdbPaths.salaryRateChanges);
+      final since = activityFeedStart(DateTime.now());
+      final salary = await queryCreatedSince(
+        _rtdb,
+        RtdbPaths.salaryRateChanges,
+        since,
+      );
       if (!_listening || _userId != userId || _session != session) return;
       final salaryFiltered = <String, Map<String, dynamic>>{};
       for (final entry in salary.entries) {
@@ -406,7 +467,7 @@ class UserOutcomeNotificationsProvider extends ChangeNotifier {
         ..addAll(_parseSalaryOutcomes(salaryFiltered, userId: userId));
 
       final profiles =
-          await _rtdb.getChildren(RtdbPaths.timeCardProfileChanges);
+          await queryCreatedSince(_rtdb, RtdbPaths.timeCardProfileChanges, since);
       if (!_listening || _userId != userId || _session != session) return;
       final profileFiltered = <String, Map<String, dynamic>>{};
       for (final entry in profiles.entries) {
@@ -419,7 +480,8 @@ class UserOutcomeNotificationsProvider extends ChangeNotifier {
         ..clear()
         ..addAll(_parseProfileOutcomes(profileFiltered, userId: userId));
 
-      final announces = await _rtdb.getChildren(RtdbPaths.announcements);
+      final announces =
+          await queryCreatedSince(_rtdb, RtdbPaths.announcements, since);
       if (!_listening || _userId != userId || _session != session) return;
       final announceFiltered = <String, Map<String, dynamic>>{};
       for (final entry in announces.entries) {
@@ -437,7 +499,12 @@ class UserOutcomeNotificationsProvider extends ChangeNotifier {
     } catch (_) {
       // Keep last known inbox state on transient RTDB errors.
     } finally {
-      if (_session == session) _polling = false;
+      if (_session == session) {
+        _polling = false;
+        if (_pollAgain && _listening && _userId == userId) {
+          unawaited(_pollOnce(userId));
+        }
+      }
     }
   }
 
@@ -814,6 +881,9 @@ class UserOutcomeNotificationsProvider extends ChangeNotifier {
         : const <String>{};
     _pollTimer?.cancel();
     _pollTimer = null;
+    _feedSub?.cancel();
+    _feedSub = null;
+    _pollAgain = false;
     _leaveSub?.cancel();
     _requesterSub?.cancel();
     _employeeSub?.cancel();

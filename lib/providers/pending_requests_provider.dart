@@ -8,6 +8,7 @@ import '../core/utils/rtdb_platform.dart';
 import '../models/user_model.dart';
 import '../models/user_role.dart';
 import '../services/notification_service.dart';
+import '../services/rtdb/rtdb_change_feed.dart';
 import '../services/rtdb/rtdb_desktop_limiter.dart';
 import '../services/rtdb/rtdb_paths.dart';
 import '../services/rtdb/rtdb_service.dart';
@@ -45,7 +46,12 @@ class PendingRequestsProvider extends ChangeNotifier {
   StreamSubscription<DatabaseEvent>? _timeSub;
   StreamSubscription<DatabaseEvent>? _leaveSub;
   StreamSubscription<DatabaseEvent>? _clockSub;
+  StreamSubscription<DatabaseEvent>? _clockExpiredSub;
+  Map<String, Map<String, dynamic>> _clockPendingRows = {};
+  Map<String, Map<String, dynamic>> _clockExpiredRows = {};
+  StreamSubscription<void>? _feedSub;
   Timer? _pollTimer;
+  bool _pollAgain = false;
   bool _listening = false;
   bool _seeded = false;
   bool _includeTimeEdits = false;
@@ -136,48 +142,71 @@ class PendingRequestsProvider extends ChangeNotifier {
   }
 
   void _startPolling() {
-    if (preferRtdbPolling) {
-      Future.delayed(const Duration(seconds: 2), () {
-        if (!_listening) return;
-        unawaited(_pollOnce());
-        _pollTimer = Timer.periodic(const Duration(seconds: 12), (_) {
-          unawaited(_pollOnce());
-        });
-      });
-      return;
-    }
-    unawaited(_pollOnce());
-    _pollTimer = Timer.periodic(const Duration(seconds: 8), (_) {
+    _pollTimer = Timer(const Duration(seconds: 2), () {
+      _pollTimer = null;
+      if (!_listening) return;
       unawaited(_pollOnce());
+      _feedSub = RtdbChangeFeed.instance.watch([
+        if (_includeTimeEdits) RtdbPaths.timeCardChangeRequests,
+        RtdbPaths.leaveRequests,
+        RtdbPaths.clockRequests,
+      ]).listen((_) => unawaited(_pollOnce()));
     });
   }
 
   Future<void> _pollOnce() async {
-    if (!_listening || _polling || RtdbDesktopLimiter.isHeavyLoading) return;
+    if (!_listening) return;
+    if (_polling || RtdbDesktopLimiter.isHeavyLoading) {
+      _pollAgain = true;
+      if (!_polling) {
+        _pollTimer ??= Timer(const Duration(seconds: 2), () {
+          _pollTimer = null;
+          unawaited(_pollOnce());
+        });
+      }
+      return;
+    }
+    _pollAgain = false;
     _polling = true;
     try {
       if (_includeTimeEdits) {
-        final time = await _rtdb.getChildren(RtdbPaths.timeCardChangeRequests);
+        final time = await _withStatus(RtdbPaths.timeCardChangeRequests);
         _applyTimePending(time);
       } else {
         _timePending = 0;
         _latestTime = null;
       }
-      final leave = await _rtdb.getChildren(RtdbPaths.leaveRequests);
+      final leave = await _withStatus(RtdbPaths.leaveRequests);
       _applyLeavePending(leave);
-      final clock = await _rtdb.getChildren(RtdbPaths.clockRequests);
-      _applyClockPending(clock);
+      _clockPendingRows = await _withStatus(RtdbPaths.clockRequests);
+      _clockExpiredRows = await _withStatus(
+        RtdbPaths.clockRequests,
+        status: 'expired',
+      );
+      _applyClockPending({..._clockPendingRows, ..._clockExpiredRows});
       _emit();
     } catch (_) {
       // Keep last good badge counts on transient RTDB errors.
     } finally {
       _polling = false;
+      if (_pollAgain && _listening) unawaited(_pollOnce());
     }
+  }
+
+  Future<Map<String, Map<String, dynamic>>> _withStatus(
+    String path, {
+    String status = 'pending',
+  }) {
+    return _rtdb.queryChildren(path, orderBy: 'status', equalTo: status);
+  }
+
+  Stream<DatabaseEvent> _watchStatus(String path, {String status = 'pending'}) {
+    return _rtdb.onQueryValue(path, orderBy: 'status', equalTo: status);
   }
 
   void _startLiveListeners() {
     if (_includeTimeEdits) {
-      _timeSub = _rtdb.onValue(RtdbPaths.timeCardChangeRequests).listen(
+      _timeSub = _watchStatus(RtdbPaths.timeCardChangeRequests).listen(
         (event) {
           _applyTimePending(RtdbService.snapshotChildren(event.snapshot));
           _emit();
@@ -193,7 +222,7 @@ class PendingRequestsProvider extends ChangeNotifier {
       _latestTime = null;
     }
 
-    _leaveSub = _rtdb.onValue(RtdbPaths.leaveRequests).listen(
+    _leaveSub = _watchStatus(RtdbPaths.leaveRequests).listen(
       (event) {
         _applyLeavePending(RtdbService.snapshotChildren(event.snapshot));
         _emit();
@@ -205,16 +234,28 @@ class PendingRequestsProvider extends ChangeNotifier {
       },
     );
 
-    _clockSub = _rtdb.onValue(RtdbPaths.clockRequests).listen(
+    void onClockError(Object _) {
+      _clockPending = 0;
+      _latestClock = null;
+      _emit();
+    }
+
+    _clockSub = _watchStatus(RtdbPaths.clockRequests).listen(
       (event) {
-        _applyClockPending(RtdbService.snapshotChildren(event.snapshot));
+        _clockPendingRows = RtdbService.snapshotChildren(event.snapshot);
+        _applyClockPending({..._clockPendingRows, ..._clockExpiredRows});
         _emit();
       },
-      onError: (_) {
-        _clockPending = 0;
-        _latestClock = null;
+      onError: onClockError,
+    );
+    _clockExpiredSub =
+        _watchStatus(RtdbPaths.clockRequests, status: 'expired').listen(
+      (event) {
+        _clockExpiredRows = RtdbService.snapshotChildren(event.snapshot);
+        _applyClockPending({..._clockPendingRows, ..._clockExpiredRows});
         _emit();
       },
+      onError: onClockError,
     );
   }
 
@@ -390,12 +431,19 @@ class PendingRequestsProvider extends ChangeNotifier {
   void _stop() {
     _pollTimer?.cancel();
     _pollTimer = null;
+    _feedSub?.cancel();
+    _feedSub = null;
+    _pollAgain = false;
     _timeSub?.cancel();
     _leaveSub?.cancel();
     _clockSub?.cancel();
+    _clockExpiredSub?.cancel();
     _timeSub = null;
     _leaveSub = null;
     _clockSub = null;
+    _clockExpiredSub = null;
+    _clockPendingRows = {};
+    _clockExpiredRows = {};
     _listening = false;
     _seeded = false;
     _includeTimeEdits = false;

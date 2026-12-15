@@ -92,7 +92,7 @@ bool hasApprovedLeaveOnDate({
 
 String formatLeaveDate(DateTime date) => formatWorkDate(date);
 
-/// Unique approved-leave calendar days for one employee (optionally within [year]).
+/// Unique approved or manually added leave days for one employee.
 int totalApprovedLeaveDaysForUser({
   required List<LeaveRequest> leaves,
   required String userId,
@@ -103,6 +103,18 @@ int totalApprovedLeaveDaysForUser({
   for (final leave in leaves) {
     if (leave.userId != userId || !leave.isApprovedLeave) continue;
     dates.addAll(approvedLeaveDatesInRange(leave, year: year));
+  }
+  for (final override in dayOverrides) {
+    if (override.userId != userId ||
+        (!override.isUnpaidLeave &&
+            !override.isEmergencyLeave &&
+            !override.isPioneeringLeave)) {
+      continue;
+    }
+    final date = _parseLeaveDate(override.workDate);
+    if (date != null && (year == null || date.year == year)) {
+      dates.add(override.workDate);
+    }
   }
   dates.removeWhere(
     (date) => isEmployeeRegularWorkDay(

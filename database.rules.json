@@ -12,8 +12,19 @@
         }
       }
     },
+    "changes": {
+      ".read": "auth != null",
+      "$collection": {
+        ".write": "auth != null",
+        ".validate": "newData.isNumber() || newData.hasChildren()",
+        "$record": {
+          ".validate": "newData.isNumber()"
+        }
+      }
+    },
     "users": {
       ".read": "auth != null",
+      ".indexOn": ["role"],
       "$userId": {
         ".write": "auth != null && (!data.exists() && auth.uid == $userId || auth.uid == $userId && (!newData.child('role').exists() || newData.child('role').val() == data.child('role').val() || auth.token.email == 'kianmaximo17@gmail.com' && newData.child('role').val() == 'superAdmin') || root.child('users').child(auth.uid).child('role').val() == 'superAdmin') && !newData.child('password').exists()",
         ".validate": "!newData.child('password').exists()"
@@ -22,6 +33,7 @@
 
     "companies": {
       ".read": "auth != null",
+      ".indexOn": ["companyId", "id"],
       "$companyId": {
         ".write": "auth != null && (root.child('users').child(auth.uid).child('role').val() == 'superAdmin' || auth.token.email == 'kianmaximo17@gmail.com')",
         "staff": {
@@ -33,14 +45,43 @@
           "$taskId": {
             ".write": "auth != null && (root.child('users').child(auth.uid).child('role').val() == 'superAdmin' || auth.token.email == 'kianmaximo17@gmail.com')"
           }
+        },
+        "timeInQrToken": {
+          ".write": "auth != null && root.child('users').child(auth.uid).child('role').val() == 'admin' && (root.child('companies').child($companyId).child('staff').child(auth.uid).child('accessLevel').val() == 'admin' || root.child('companyStaff').child($companyId).child(auth.uid).child('accessLevel').val() == 'admin')",
+          ".validate": "newData.isString() && newData.val().length >= 16 && newData.val().length <= 64"
         }
+      }
+    },
+
+    "companyStaff": {
+      ".read": "auth != null",
+      "$companyId": {
+        ".write": "auth != null && (root.child('users').child(auth.uid).child('role').val() == 'superAdmin' || auth.token.email == 'kianmaximo17@gmail.com')",
+        "$staffId": {
+          ".write": "auth != null && root.child('users').child(auth.uid).child('role').val() == 'admin' && root.child('companyStaff').child($companyId).child(auth.uid).child('accessLevel').val() == 'admin'"
+        }
+      }
+    },
+
+    "companyRoles": {
+      ".read": "auth != null",
+      "$companyId": {
+        ".write": "auth != null && (root.child('users').child(auth.uid).child('role').val() == 'superAdmin' || auth.token.email == 'kianmaximo17@gmail.com')"
+      }
+    },
+
+    "companyTasks": {
+      ".read": "auth != null",
+      "$companyId": {
+        ".write": "auth != null && (root.child('users').child(auth.uid).child('role').val() == 'superAdmin' || auth.token.email == 'kianmaximo17@gmail.com')"
       }
     },
 
     "timeEntries": {
       ".read": "auth != null",
+      ".indexOn": ["userId", "companyDocumentId", "userDay", "companyDay"],
       "$entryId": {
-        ".write": "(auth != null && (root.child('users').child(auth.uid).child('role').val() == 'admin' || root.child('users').child(auth.uid).child('role').val() == 'superAdmin' || auth.token.email == 'kianmaximo17@gmail.com')) || (auth != null && data.child('userId').val() == auth.uid && data.child('status').val() == 'open' && !data.child('timeOut').exists() && newData.child('status').val() == 'closed' && newData.child('timeOut').isNumber() && newData.child('timeOut').val() > data.child('timeIn').val() && newData.child('timeOut').val() >= now - 60000 && newData.child('timeOut').val() <= now + 60000 && newData.child('durationSeconds').isNumber() && newData.child('durationSeconds').val() >= 0 && newData.child('durationSeconds').val() * 1000 <= newData.child('timeOut').val() - data.child('timeIn').val() && newData.child('durationSeconds').val() * 1000 > newData.child('timeOut').val() - data.child('timeIn').val() - 1000 && newData.child('updatedAt').val() == now && newData.child('userId').val() == data.child('userId').val() && newData.child('userEmail').val() == data.child('userEmail').val() && newData.child('username').val() == data.child('username').val() && newData.child('companyId').val() == data.child('companyId').val() && newData.child('companyDocumentId').val() == data.child('companyDocumentId').val() && newData.child('companyName').val() == data.child('companyName').val() && newData.child('timeIn').val() == data.child('timeIn').val() && newData.child('workDate').val() == data.child('workDate').val() && newData.child('createdAt').val() == data.child('createdAt').val())"
+        ".write": "(auth != null && (root.child('users').child(auth.uid).child('role').val() == 'admin' || root.child('users').child(auth.uid).child('role').val() == 'superAdmin' || auth.token.email == 'kianmaximo17@gmail.com')) || (auth != null && !data.exists() && newData.child('userId').val() == auth.uid && newData.child('status').val() == 'open' && newData.child('timeIn').isNumber() && newData.child('timeIn').val() >= now - 60000 && newData.child('timeIn').val() <= now + 60000 && !newData.child('timeOut').exists() && !newData.child('durationSeconds').exists() && newData.child('companyDocumentId').isString() && (root.child('companies').child(newData.child('companyDocumentId').val()).child('staff').child(auth.uid).exists() || root.child('companyStaff').child(newData.child('companyDocumentId').val()).child(auth.uid).exists())) || (auth != null && data.child('userId').val() == auth.uid && data.child('status').val() == 'open' && !data.child('timeOut').exists() && newData.child('status').val() == 'closed' && newData.child('timeOut').isNumber() && newData.child('timeOut').val() > data.child('timeIn').val() && newData.child('timeOut').val() >= now - 60000 && newData.child('timeOut').val() <= now + 60000 && newData.child('durationSeconds').isNumber() && newData.child('durationSeconds').val() >= 0 && newData.child('durationSeconds').val() * 1000 <= newData.child('timeOut').val() - data.child('timeIn').val() && newData.child('durationSeconds').val() * 1000 > newData.child('timeOut').val() - data.child('timeIn').val() - 1000 && newData.child('updatedAt').val() == now && newData.child('userId').val() == data.child('userId').val() && newData.child('userEmail').val() == data.child('userEmail').val() && newData.child('username').val() == data.child('username').val() && newData.child('companyId').val() == data.child('companyId').val() && newData.child('companyDocumentId').val() == data.child('companyDocumentId').val() && newData.child('companyName').val() == data.child('companyName').val() && newData.child('timeIn').val() == data.child('timeIn').val() && newData.child('workDate').val() == data.child('workDate').val() && newData.child('createdAt').val() == data.child('createdAt').val())"
       }
     },
 
@@ -53,6 +94,7 @@
 
     "leaveRequests": {
       ".read": "auth != null",
+      ".indexOn": ["userId", "companyDocumentId", "status", "createdAt"],
       "$requestId": {
         ".write": "auth != null && ((!data.exists() && newData.child('userId').val() == auth.uid && newData.child('status').val() == 'pending') || root.child('users').child(auth.uid).child('role').val() == 'admin' || root.child('users').child(auth.uid).child('role').val() == 'superAdmin' || auth.token.email == 'kianmaximo17@gmail.com')"
       }
@@ -60,6 +102,7 @@
 
     "clockRequests": {
       ".read": "auth != null",
+      ".indexOn": ["userId", "status", "createdAt"],
       "$requestId": {
         ".write": "auth != null && ((!data.exists() && newData.child('userId').val() == auth.uid && newData.child('status').val() == 'pending' && (newData.child('type').val() == 'clockIn' || newData.child('type').val() == 'clockOut')) || root.child('users').child(auth.uid).child('role').val() == 'admin' || root.child('users').child(auth.uid).child('role').val() == 'superAdmin' || auth.token.email == 'kianmaximo17@gmail.com')"
       }
@@ -67,6 +110,7 @@
 
     "timeCardChangeRequests": {
       ".read": "auth != null",
+      ".indexOn": ["requesterId", "employeeId", "status", "createdAt"],
       "$requestId": {
         ".write": "auth != null && ((!data.exists() && newData.child('status').val() == 'pending' && newData.child('requesterId').val() == auth.uid && (root.child('users').child(auth.uid).child('role').val() == 'admin' || root.child('users').child(auth.uid).child('role').val() == 'superAdmin' || auth.token.email == 'kianmaximo17@gmail.com' || newData.child('employeeId').val() == auth.uid)) || root.child('users').child(auth.uid).child('role').val() == 'admin' || root.child('users').child(auth.uid).child('role').val() == 'superAdmin' || auth.token.email == 'kianmaximo17@gmail.com')"
       }
@@ -81,6 +125,7 @@
 
     "salaryRateChanges": {
       ".read": "auth != null",
+      ".indexOn": ["createdAt"],
       "$changeId": {
         ".write": "auth != null && ((!data.exists() && newData.child('type').val() == 'salaryRate' && newData.child('actorId').val() == auth.uid && (root.child('users').child(auth.uid).child('role').val() == 'admin' || root.child('users').child(auth.uid).child('role').val() == 'superAdmin')) || root.child('users').child(auth.uid).child('role').val() == 'superAdmin' || auth.token.email == 'kianmaximo17@gmail.com')"
       }
@@ -88,6 +133,7 @@
 
     "timeCardProfileChanges": {
       ".read": "auth != null",
+      ".indexOn": ["createdAt"],
       "$changeId": {
         ".write": "auth != null && ((!data.exists() && newData.child('type').val() == 'timeCardProfile' && newData.child('actorId').val() == auth.uid && (root.child('users').child(auth.uid).child('role').val() == 'admin' || root.child('users').child(auth.uid).child('role').val() == 'superAdmin')) || root.child('users').child(auth.uid).child('role').val() == 'superAdmin' || auth.token.email == 'kianmaximo17@gmail.com')"
       }
@@ -95,6 +141,7 @@
 
     "timeCardDayOverrides": {
       ".read": "auth != null",
+      ".indexOn": ["userId", "companyDocumentId"],
       "$overrideId": {
         ".write": "auth != null && (root.child('users').child(auth.uid).child('role').val() == 'admin' || root.child('users').child(auth.uid).child('role').val() == 'superAdmin' || auth.token.email == 'kianmaximo17@gmail.com')"
       }
@@ -113,6 +160,7 @@
     },
     "announcements": {
       ".read": "auth != null",
+      ".indexOn": ["createdAt"],
       "$announcementId": {
         ".write": "auth != null && ((!data.exists() && newData.child('type').val() == 'announcement' && newData.child('actorId').val() == auth.uid && (root.child('users').child(auth.uid).child('role').val() == 'superAdmin' || auth.token.email == 'kianmaximo17@gmail.com')) || root.child('users').child(auth.uid).child('role').val() == 'superAdmin' || auth.token.email == 'kianmaximo17@gmail.com')"
       }

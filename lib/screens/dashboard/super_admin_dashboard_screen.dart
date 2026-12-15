@@ -39,9 +39,6 @@ class _SuperAdminDashboardScreenState extends State<SuperAdminDashboardScreen>
   List<String> get realtimePaths => const ['companies'];
 
   @override
-  Duration? get desktopRefreshInterval => const Duration(seconds: 5);
-
-  @override
   Future<void> refreshRealtimeData() async {
     await context.read<CompanyProvider>().loadCompanies();
   }

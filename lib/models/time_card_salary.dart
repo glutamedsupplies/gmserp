@@ -26,6 +26,7 @@ class EmployeeSalaryBreakdown {
     required this.absentDays,
     required this.excuseDays,
     this.emergencyDays = 0,
+    this.pioneeringDays = 0,
     required this.totalLateMinutes,
     required this.totalEarlyOutMinutes,
     required this.totalWorkedMinutes,
@@ -50,6 +51,7 @@ class EmployeeSalaryBreakdown {
   final int absentDays;
   final int excuseDays;
   final int emergencyDays;
+  final int pioneeringDays;
   final int totalLateMinutes;
   final int totalEarlyOutMinutes;
   final int totalWorkedMinutes;
@@ -66,8 +68,8 @@ class EmployeeSalaryBreakdown {
   final double hourlyRate;
   final double minuteRate;
 
-  /// Present + Late days that earn the daily base salary.
-  int get payableDays => presentDays + lateDays + emergencyDays;
+  /// Present, Late, and Pioneering leave days paid at the daily rate.
+  int get payableDays => presentDays + lateDays + pioneeringDays;
 
   double get basicPay => grossPay;
 
@@ -157,6 +159,12 @@ ClockInBlockReason? clockInBlockReasonFor({
   String employeeId = '',
 }) {
   final workDate = formatWorkDate(at);
+  weeklySchedule = scheduleForEmployeeDate(
+    date: at,
+    userId: employeeId,
+    overrides: dayOverrides,
+    weeklySchedule: weeklySchedule,
+  );
   final regularWorkDay = isEmployeeRegularWorkDay(
     overrides: dayOverrides,
     userId: employeeId,
@@ -164,6 +172,22 @@ ClockInBlockReason? clockInBlockReasonFor({
   );
   if (!regularWorkDay &&
       isEmployeeEmergencyLeave(
+        overrides: dayOverrides,
+        userId: employeeId,
+        workDate: workDate,
+      )) {
+    return ClockInBlockReason.onLeave;
+  }
+  if (!regularWorkDay &&
+      isEmployeeUnpaidLeave(
+        overrides: dayOverrides,
+        userId: employeeId,
+        workDate: workDate,
+      )) {
+    return ClockInBlockReason.onLeave;
+  }
+  if (!regularWorkDay &&
+      isEmployeePioneeringLeave(
         overrides: dayOverrides,
         userId: employeeId,
         workDate: workDate,
@@ -226,7 +250,15 @@ String clockInBlockedMessage({
   required ClockInBlockReason reason,
   EmployeeWeeklySchedule? weeklySchedule,
   TimeCardSchedule globalSchedule = TimeCardSchedule.defaults,
+  List<EmployeeDayScheduleOverride> dayOverrides = const [],
+  String employeeId = '',
 }) {
+  weeklySchedule = scheduleForEmployeeDate(
+    date: at,
+    userId: employeeId,
+    overrides: dayOverrides,
+    weeklySchedule: weeklySchedule,
+  );
   switch (reason) {
     case ClockInBlockReason.dayOff:
       return 'Time in is locked today — this is a scheduled day off.';
@@ -261,6 +293,8 @@ String? clockInBlockedMessageOrNull({
   return clockInBlockedMessage(
     at: at,
     reason: reason,
+    dayOverrides: dayOverrides,
+    employeeId: employeeId,
     weeklySchedule: weeklySchedule,
     globalSchedule: globalSchedule,
   );
@@ -326,20 +360,6 @@ DateTime scheduledShiftEndOn({
       .add(Duration(minutes: globalSchedule.paidWorkMinutes + breakMinutes));
 }
 
-/// Minutes of unpaid break overlapping `[from, to)`.
-int unpaidBreakOverlapMinutes({
-  required DateTime from,
-  required DateTime to,
-  required DateTime breakStart,
-  required DateTime breakEnd,
-}) {
-  if (!to.isAfter(from) || !breakEnd.isAfter(breakStart)) return 0;
-  final overlapStart = from.isAfter(breakStart) ? from : breakStart;
-  final overlapEnd = to.isBefore(breakEnd) ? to : breakEnd;
-  if (!overlapEnd.isAfter(overlapStart)) return 0;
-  return overlapEnd.difference(overlapStart).inMinutes;
-}
-
 /// Payable late minutes from scheduled start to clock-in, excluding lunch break.
 ///
 /// Examples (9:00–18:00, lunch 12:00–13:00):
@@ -385,17 +405,12 @@ int earlyOutMinutesForClockOut({
     weeklySchedule: weeklySchedule,
     globalSchedule: globalSchedule,
   );
-  if (!timeOut.isBefore(shiftEnd)) return 0;
-
-  final wallMinutes = shiftEnd.difference(timeOut).inMinutes;
-  final lunchSkipped = unpaidBreakOverlapMinutes(
-    from: timeOut,
-    to: shiftEnd,
-    breakStart: globalSchedule.breakStartOn(date),
-    breakEnd: globalSchedule.breakEndOn(date),
+  return earlyOutMinutesToShiftEnd(
+    date: date,
+    timeOut: timeOut,
+    shiftEnd: shiftEnd,
+    globalSchedule: globalSchedule,
   );
-  final payable = wallMinutes - lunchSkipped;
-  return payable < 0 ? 0 : payable;
 }
 
 /// Latest closed time-out for the day, or null if any session is still open /
@@ -449,6 +464,7 @@ EmployeeSalaryBreakdown computeEmployeeSalaryBreakdown({
   TimeCardSchedule globalSchedule = TimeCardSchedule.defaults,
   double otherDeductions = 0,
   double additions = 0,
+  List<EmployeeDayScheduleOverride> dayOverrides = const [],
 }) {
   final rateProfile = EmployeeTimeCardProfile(
     dailyRate: dailyRate,
@@ -462,6 +478,7 @@ EmployeeSalaryBreakdown computeEmployeeSalaryBreakdown({
   var absentDays = 0;
   var excuseDays = 0;
   var emergencyDays = 0;
+  var pioneeringDays = 0;
   var totalLateMinutes = 0;
   var totalEarlyOutMinutes = 0;
   var totalWorkedMinutes = 0;
@@ -503,6 +520,10 @@ EmployeeSalaryBreakdown computeEmployeeSalaryBreakdown({
       case 'Emergency':
         if (!countedDates.add(row.workDate)) continue;
         emergencyDays++;
+        excuseDays++;
+      case 'Pioneering Leave':
+        if (!countedDates.add(row.workDate)) continue;
+        pioneeringDays++;
         basicPay += dayRate;
       case 'Present':
       case 'Late':
@@ -523,6 +544,14 @@ EmployeeSalaryBreakdown computeEmployeeSalaryBreakdown({
         }
 
         final date = parseWorkDateString(row.workDate);
+        final daySchedule = date == null
+            ? weeklySchedule
+            : scheduleForEmployeeDate(
+                date: date,
+                userId: employeeId,
+                overrides: dayOverrides,
+                weeklySchedule: weeklySchedule,
+              );
         final worked = paidMinutesForDay(
           workedMinutesFromEntries(dayEntries),
           cap: paidMinutes,
@@ -538,7 +567,7 @@ EmployeeSalaryBreakdown computeEmployeeSalaryBreakdown({
           final minutes = lateMinutesForClockIn(
             date: date,
             timeIn: firstIn,
-            weeklySchedule: weeklySchedule,
+            weeklySchedule: daySchedule,
             globalSchedule: globalSchedule,
           );
           totalLateMinutes += minutes;
@@ -552,7 +581,7 @@ EmployeeSalaryBreakdown computeEmployeeSalaryBreakdown({
           final earlyMinutes = earlyOutMinutesForClockOut(
             date: date,
             timeOut: lastOut,
-            weeklySchedule: weeklySchedule,
+            weeklySchedule: daySchedule,
             globalSchedule: globalSchedule,
           );
           totalEarlyOutMinutes += earlyMinutes;
@@ -595,6 +624,7 @@ EmployeeSalaryBreakdown computeEmployeeSalaryBreakdown({
     absentDays: absentDays,
     excuseDays: excuseDays,
     emergencyDays: emergencyDays,
+    pioneeringDays: pioneeringDays,
     totalLateMinutes: totalLateMinutes,
     totalEarlyOutMinutes: totalEarlyOutMinutes,
     totalWorkedMinutes: totalWorkedMinutes,
@@ -618,6 +648,7 @@ List<EmployeeSalaryBreakdown> computeSalaryBreakdowns({
   Map<String, String> namesByUserId = const {},
   Map<String, List<TimeEntry>> entriesByUserId = const {},
   Map<String, EmployeeWeeklySchedule> weeklySchedulesByUserId = const {},
+  List<EmployeeDayScheduleOverride> dayOverrides = const [],
   TimeCardSchedule globalSchedule = TimeCardSchedule.defaults,
 }) {
   final grouped = <String, List<TimeCardTableRow>>{};
@@ -656,6 +687,7 @@ List<EmployeeSalaryBreakdown> computeSalaryBreakdowns({
       computeEmployeeSalaryBreakdown(
         employeeId: employeeId,
         employeeName: name,
+        dayOverrides: dayOverrides,
         dailyRate: rate,
         rateHistory: employeeId.isEmpty
             ? (rateHistoriesByUserId.isEmpty

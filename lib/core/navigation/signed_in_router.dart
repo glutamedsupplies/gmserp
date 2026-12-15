@@ -29,6 +29,7 @@ import '../../screens/dashboard/super_admin_task_lists_screen.dart';
 import '../../screens/dashboard/super_admin_time_card_details_screen.dart';
 import '../../screens/dashboard/super_admin_time_card_settings_screen.dart';
 import '../../screens/dashboard/super_admin_users_screen.dart';
+import '../../screens/dashboard/time_in_qr_screen.dart';
 import 'role_gate.dart';
 
 /// Builds the signed-in shell page for [settings]. Unknown routes fall back to
@@ -129,6 +130,8 @@ Widget buildSignedInPage(RouteSettings settings) {
       return const AdminOrSuperAdminGate(
         child: SuperAdminTimeCardSettingsScreen(),
       );
+    case AppRoutes.timeInQr:
+      return const AdminOrSuperAdminGate(child: TimeInQrScreen());
     case AppRoutes.selectCompany:
       return const SelectCompanyScreen();
     case AppRoutes.profile:

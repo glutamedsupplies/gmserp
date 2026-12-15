@@ -1,7 +1,9 @@
 import '../models/company_model.dart';
 import '../models/employee_day_schedule_override.dart';
+import '../models/employee_time_card_profile.dart';
 import '../models/user_model.dart';
 import 'rtdb/rtdb_paths.dart';
+import 'rtdb/rtdb_queries.dart';
 import 'rtdb/rtdb_service.dart';
 
 class EmployeeDayScheduleOverrideRepository {
@@ -14,9 +16,11 @@ class EmployeeDayScheduleOverrideRepository {
 
   String _path(String id) => '${RtdbPaths.timeCardDayOverrides}/$id';
 
-  Future<List<EmployeeDayScheduleOverride>> _loadAll() async {
+  Future<List<EmployeeDayScheduleOverride>> _load(
+    Future<Map<String, Map<String, dynamic>>> Function() read,
+  ) async {
     try {
-      final children = await _rtdb.getChildren(RtdbPaths.timeCardDayOverrides);
+      final children = await read();
       return children.entries
           .map(
             (entry) => EmployeeDayScheduleOverride.fromFirestore(
@@ -33,17 +37,15 @@ class EmployeeDayScheduleOverrideRepository {
   Future<List<EmployeeDayScheduleOverride>> listByCompanyId(
     String companyId, {
     String? companyDocumentId,
-  }) async {
-    final docId = companyDocumentId?.trim() ?? '';
-    return (await _loadAll())
-        .where(
-          (item) =>
-              item.companyId == companyId ||
-              item.companyDocumentId == companyId ||
-              (docId.isNotEmpty &&
-                  (item.companyId == docId || item.companyDocumentId == docId)),
-        )
-        .toList();
+  }) {
+    return _load(
+      () => queryCompanyChildren(
+        _rtdb,
+        RtdbPaths.timeCardDayOverrides,
+        companyId: companyId,
+        companyDocumentId: companyDocumentId,
+      ),
+    );
   }
 
   Future<List<EmployeeDayScheduleOverride>> listForUserCompany({
@@ -52,15 +54,20 @@ class EmployeeDayScheduleOverrideRepository {
     String? companyDocumentId,
   }) async {
     final docId = companyDocumentId?.trim() ?? '';
-    return (await _loadAll())
+    final mine = await _load(
+      () => queryUserChildren(
+        _rtdb,
+        RtdbPaths.timeCardDayOverrides,
+        userId: userId,
+      ),
+    );
+    return mine
         .where(
           (item) =>
-              item.userId == userId &&
-              (item.companyId == companyId ||
-                  item.companyDocumentId == companyId ||
-                  (docId.isNotEmpty &&
-                      (item.companyId == docId ||
-                          item.companyDocumentId == docId))),
+              item.companyId == companyId ||
+              item.companyDocumentId == companyId ||
+              (docId.isNotEmpty &&
+                  (item.companyId == docId || item.companyDocumentId == docId)),
         )
         .toList();
   }
@@ -82,24 +89,40 @@ class EmployeeDayScheduleOverrideRepository {
     return null;
   }
 
-  Future<void> setDayOff({
+  Future<void> setDayOverride({
     required UserModel actor,
     required CompanyModel company,
     required String employeeId,
     required String workDate,
     required bool dayOff,
     bool emergencyLeave = false,
+    bool unpaidLeave = false,
+    bool pioneeringLeave = false,
     bool regularWorkDay = false,
     String note = '',
+    DayShiftSchedule? shift,
   }) async {
-    if (regularWorkDay && (dayOff || emergencyLeave)) {
+    if (shift != null &&
+        (dayOff ||
+            emergencyLeave ||
+            unpaidLeave ||
+            pioneeringLeave ||
+            !shift.isWorkDay)) {
+      throw StateError('Custom hours require a working day.');
+    }
+    if (regularWorkDay &&
+        (dayOff || emergencyLeave || unpaidLeave || pioneeringLeave)) {
+      throw StateError('Choose only one attendance status.');
+    }
+    if ((dayOff ? 1 : 0) +
+            (emergencyLeave ? 1 : 0) +
+            (unpaidLeave ? 1 : 0) +
+            (pioneeringLeave ? 1 : 0) >
+        1) {
       throw StateError('Choose only one attendance status.');
     }
     if (emergencyLeave && note.trim().isEmpty) {
       throw StateError('A note is required for emergency leave.');
-    }
-    if (emergencyLeave && dayOff) {
-      throw StateError('Choose either day off or emergency leave.');
     }
     final existing = await findForUserDate(
       userId: employeeId,
@@ -108,7 +131,12 @@ class EmployeeDayScheduleOverrideRepository {
       workDate: workDate,
     );
 
-    if (!dayOff && !emergencyLeave && !regularWorkDay) {
+    if (!dayOff &&
+        !emergencyLeave &&
+        !unpaidLeave &&
+        !pioneeringLeave &&
+        !regularWorkDay &&
+        shift == null) {
       if (existing != null) {
         await _rtdb.remove(_path(existing.id));
       }
@@ -128,6 +156,9 @@ class EmployeeDayScheduleOverrideRepository {
       isDayOff: dayOff,
       isRegularWorkDay: regularWorkDay,
       isEmergencyLeave: emergencyLeave,
+      isUnpaidLeave: unpaidLeave,
+      isPioneeringLeave: pioneeringLeave,
+      shift: shift,
       note: emergencyLeave ? note.trim() : '',
       setById: actor.id,
       setByName: actorName,

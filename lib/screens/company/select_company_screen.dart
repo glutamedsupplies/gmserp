@@ -31,9 +31,6 @@ class _SelectCompanyScreenState extends State<SelectCompanyScreen>
   List<String> get realtimePaths => const ['companies', 'users'];
 
   @override
-  Duration? get desktopRefreshInterval => const Duration(seconds: 5);
-
-  @override
   Future<void> refreshRealtimeData() async {
     final user = context.read<AuthProvider>().user;
     if (user != null) {
